@@ -1,4 +1,6 @@
-use phantom_snap_api::{build_router, resolve_allowed_origin, resolve_port};
+use phantom_snap_api::db::connect_and_migrate;
+use phantom_snap_api::{build_router_with_db, resolve_allowed_origin, resolve_port};
+use std::env;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use tokio::net::TcpListener;
@@ -22,7 +24,28 @@ async fn main() -> ExitCode {
         }
     };
 
-    let app = match build_router(&allowed_origin) {
+    let database_url = match env::var("DATABASE_URL") {
+        Ok(value) if !value.trim().is_empty() => value.trim().to_string(),
+        _ => {
+            error!("DATABASE_URL must be set");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let pool = match connect_and_migrate(&database_url).await {
+        Ok(pool) => pool,
+        Err(err) => {
+            // Avoid echoing raw configuration errors that could contain connection URL details.
+            if matches!(err, sqlx::Error::Configuration(_)) {
+                error!("failed to initialize database pool: invalid configuration");
+            } else {
+                error!("failed to connect to database and apply migrations: {err}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let app = match build_router_with_db(&allowed_origin, Some(pool)) {
         Ok(router) => router,
         Err(err) => {
             error!("{err}");
