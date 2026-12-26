@@ -1,0 +1,98 @@
+name: Security Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-gate:
+    name: security-gate
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: phantom_snap_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/phantom_snap_test
+      ALLOWED_ORIGIN: https://phantom-snap.pages.dev
+      RUST_BACKTRACE: 1
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect active workspace packages
+        id: detect
+        run: |
+          echo "has_rust=$( [[ -f services/api/Cargo.toml || -f crates/crypto-wasm/Cargo.toml || -f crates/shared-proto/Cargo.toml ]] && echo true || echo false )" >> "$GITHUB_OUTPUT"
+          echo "has_wasm=$( [[ -f crates/crypto-wasm/Cargo.toml ]] && echo true || echo false )" >> "$GITHUB_OUTPUT"
+          echo "has_web=$( [[ -f apps/web/package.json ]] && echo true || echo false )" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        if: steps.detect.outputs.has_rust == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo dependencies
+        if: steps.detect.outputs.has_rust == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            services/api
+            crates/crypto-wasm
+            crates/shared-proto
+
+      - name: Install cargo-audit and wasm-pack
+        if: steps.detect.outputs.has_rust == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,wasm-pack
+
+      - name: Setup pnpm
+        if: steps.detect.outputs.has_web == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        if: steps.detect.outputs.has_web == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+
+      - name: Run Unified Security & Build Gate
+        run: bash scripts/security-check.sh
+
+      - name: Run Headless Chrome WASM Crypto Tests
+        if: steps.detect.outputs.has_wasm == 'true'
+        run: |
+          if [[ -d crates/crypto-wasm/tests ]]; then
+            cd crates/crypto-wasm
+            wasm-pack test --headless --chrome
+          fi
