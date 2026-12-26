@@ -35,20 +35,34 @@ jobs:
 
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/phantom_snap_test
-      ALLOWED_ORIGIN: https://phantom-snap.pages.dev
+      ALLOWED_ORIGIN: [https://phantom-snap.pages.dev](https://phantom-snap.pages.dev)
       RUST_BACKTRACE: 1
       CARGO_TERM_COLOR: always
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Detect active workspace packages
         id: detect
         run: |
-          echo "has_rust=$( [[ -f services/api/Cargo.toml || -f crates/crypto-wasm/Cargo.toml || -f crates/shared-proto/Cargo.toml ]] && echo true || echo false )" >> "$GITHUB_OUTPUT"
-          echo "has_wasm=$( [[ -f crates/crypto-wasm/Cargo.toml ]] && echo true || echo false )" >> "$GITHUB_OUTPUT"
-          echo "has_web=$( [[ -f apps/web/package.json ]] && echo true || echo false )" >> "$GITHUB_OUTPUT"
+          if [[ -f services/api/Cargo.toml || -f crates/crypto-wasm/Cargo.toml || -f crates/shared-proto/Cargo.toml ]]; then
+            echo "has_rust=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_rust=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ -f crates/crypto-wasm/Cargo.toml ]]; then
+            echo "has_wasm=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_wasm=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [[ -f apps/web/package.json ]]; then
+            echo "has_web=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_web=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Rust toolchain
         if: steps.detect.outputs.has_rust == 'true'
@@ -74,20 +88,26 @@ jobs:
 
       - name: Setup pnpm
         if: steps.detect.outputs.has_web == 'true'
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
-          version: 9
+          version: 10
 
       - name: Setup Node.js
         if: steps.detect.outputs.has_web == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/web/pnpm-lock.yaml
 
       - name: Run Unified Security & Build Gate
-        run: bash scripts/security-check.sh
+        run: |
+          if [[ ! -f scripts/security-check.sh ]]; then
+            echo "::error::Missing scripts/security-check.sh in repository."
+            exit 1
+          fi
+          sed -i 's/\r$//' scripts/security-check.sh
+          bash scripts/security-check.sh
 
       - name: Run Headless Chrome WASM Crypto Tests
         if: steps.detect.outputs.has_wasm == 'true'
