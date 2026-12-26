@@ -109,7 +109,7 @@ async fn migrations_are_idempotent_and_create_all_tables_and_indexes() {
         .expect("second connect_and_migrate should be idempotent");
 
     let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+        "SELECT table_name::TEXT FROM information_schema.tables WHERE table_schema = 'public'",
     )
     .fetch_all(&pool)
     .await
@@ -124,7 +124,7 @@ async fn migrations_are_idempotent_and_create_all_tables_and_indexes() {
     }
 
     let indexes: Vec<String> =
-        sqlx::query_scalar("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'")
+        sqlx::query_scalar("SELECT indexname::TEXT FROM pg_indexes WHERE schemaname = 'public'")
             .fetch_all(&pool)
             .await
             .expect("query pg_indexes");
