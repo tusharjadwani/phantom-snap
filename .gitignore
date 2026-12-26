@@ -1,0 +1,19 @@
+# Environment & secrets
+.env
+.env.*
+
+# Rust build artifacts
+target/
+
+# Frontend dependencies & build outputs
+node_modules/
+apps/web/dist/
+apps/web/src/wasm-pkg/
+
+# OS & editor temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
