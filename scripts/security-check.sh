@@ -94,17 +94,21 @@ fi
 # ------------------------------------------------------------
 info "2/5 Checking Rust backend (services/api)..."
 if [[ -f "services/api/Cargo.toml" ]]; then
-  (
-    cd services/api
-    cargo fmt --all -- --check
-    cargo clippy --all-targets -- -D warnings
-    cargo test
+  if (
+    cd services/api &&
+    cargo fmt --all -- --check &&
+    cargo clippy --all-targets -- -D warnings &&
+    cargo test &&
     if command -v cargo-audit >/dev/null 2>&1; then
       cargo audit
     else
       info "cargo-audit not installed locally (will still run in GitHub Actions)"
     fi
-  ) && pass "Rust backend checks passed" || fail "Rust backend checks failed"
+  ); then
+    pass "Rust backend checks passed"
+  else
+    fail "Rust backend checks failed"
+  fi
 else
   info "services/api/Cargo.toml not created yet — skipping"
 fi
@@ -114,20 +118,26 @@ fi
 # ------------------------------------------------------------
 info "3/5 Checking Rust WASM crypto crate (crates/crypto-wasm)..."
 if [[ -f "crates/crypto-wasm/Cargo.toml" ]]; then
-  (
-    cd crates/crypto-wasm
-    cargo fmt --all -- --check
-    cargo clippy --all-targets -- -D warnings
-    cargo test
+  if (
+    cd crates/crypto-wasm &&
+    cargo fmt --all -- --check &&
+    cargo clippy --all-targets -- -D warnings &&
+    cargo test &&
     if command -v wasm-pack >/dev/null 2>&1; then
       wasm-pack build --target web --release --out-dir ../../apps/web/src/wasm-pkg
     else
       cargo check --target wasm32-unknown-unknown
-    fi
+    fi &&
     if command -v cargo-audit >/dev/null 2>&1; then
       cargo audit
+    else
+      info "cargo-audit not installed locally (will still run in GitHub Actions)"
     fi
-  ) && pass "Rust WASM crypto checks passed" || fail "Rust WASM crypto checks failed"
+  ); then
+    pass "Rust WASM crypto checks passed"
+  else
+    fail "Rust WASM crypto checks failed"
+  fi
 else
   info "crates/crypto-wasm/Cargo.toml not created yet — skipping"
 fi
@@ -137,12 +147,16 @@ fi
 # ------------------------------------------------------------
 info "4/5 Checking shared protocol crate (crates/shared-proto)..."
 if [[ -f "crates/shared-proto/Cargo.toml" ]]; then
-  (
-    cd crates/shared-proto
-    cargo fmt --all -- --check
-    cargo clippy --all-targets -- -D warnings
+  if (
+    cd crates/shared-proto &&
+    cargo fmt --all -- --check &&
+    cargo clippy --all-targets -- -D warnings &&
     cargo test
-  ) && pass "Shared protocol crate checks passed" || fail "Shared protocol crate checks failed"
+  ); then
+    pass "Shared protocol crate checks passed"
+  else
+    fail "Shared protocol crate checks failed"
+  fi
 else
   info "crates/shared-proto/Cargo.toml not created yet — skipping"
 fi
@@ -152,16 +166,20 @@ fi
 # ------------------------------------------------------------
 info "5/5 Checking frontend (apps/web)..."
 if [[ -f "apps/web/package.json" ]]; then
-  (
-    cd apps/web
-    pnpm install --frozen-lockfile || pnpm install
-    pnpm exec tsc --noEmit
+  if (
+    cd apps/web &&
+    { pnpm install --frozen-lockfile || pnpm install; } &&
+    pnpm exec tsc --noEmit &&
     if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
       pnpm test -- --run
-    fi
-    pnpm build
+    fi &&
+    pnpm build &&
     pnpm audit --audit-level=high
-  ) && pass "Frontend checks passed" || fail "Frontend checks failed"
+  ); then
+    pass "Frontend checks passed"
+  else
+    fail "Frontend checks failed"
+  fi
 else
   info "apps/web/package.json not created yet — skipping"
 fi
