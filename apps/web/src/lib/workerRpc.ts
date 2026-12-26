@@ -1,3 +1,6 @@
+import cryptoWorkerUrl from "../workers/crypto.worker.ts?worker&url";
+import { toTrustedWorkerUrl } from "./trustedTypes";
+
 export interface WorkerPingRequest {
   id: number;
   type: "ping";
@@ -23,10 +26,12 @@ interface PendingRequest {
 const DEFAULT_PING_TIMEOUT_MS = 3000;
 
 export function createCryptoWorkerClient(
-  workerFactory: () => Worker = () =>
-    new Worker(new URL("../workers/crypto.worker.ts", import.meta.url), {
+  workerFactory: () => Worker = () => {
+    const trustedUrl = toTrustedWorkerUrl(cryptoWorkerUrl);
+    return new Worker(trustedUrl as unknown as URL, {
       type: "module",
-    }),
+    });
+  },
 ): CryptoWorkerClient {
   const worker = workerFactory();
   const pending = new Map<number, PendingRequest>();
