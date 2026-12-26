@@ -1,6 +1,3 @@
-## 3. `scripts/security-check.sh`
-
-```bash
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -31,14 +28,12 @@ echo "============================================================"
 info "1/5 Running forbidden-pattern security scan..."
 
 if [[ -d "apps/web/src" ]]; then
-  # Ban localStorage, sessionStorage, XSS sinks, dynamic eval
   if grep -rnE "\b(localStorage|sessionStorage|dangerouslySetInnerHTML|document\.write)\b|\.(innerHTML|outerHTML)\s*=|\beval\s*\(|new\s+Function\s*\(" apps/web/src; then
     fail "Forbidden browser storage or XSS sink detected in apps/web/src!"
   else
     pass "No forbidden storage or XSS sinks in apps/web/src"
   fi
 
-  # Ban direct WASM imports outside apps/web/src/workers/
   if grep -rnE "wasm-pkg" apps/web/src --exclude-dir="workers" --exclude-dir="wasm-pkg"; then
     fail "Direct wasm-pkg import detected outside apps/web/src/workers/! Crypto MUST stay isolated in workers."
   else
@@ -49,7 +44,6 @@ else
 fi
 
 if [[ -d "apps/web" ]]; then
-  # Ban external third-party script or stylesheet CDN links in HTML
   if grep -rnE "<script[^>]+src=[\"']https?://|<link[^>]+href=[\"']https?://" apps/web --include="*.html"; then
     fail "External third-party script or stylesheet CDN detected in HTML!"
   else
@@ -57,10 +51,8 @@ if [[ -d "apps/web" ]]; then
   fi
 fi
 
-# Verify strict Cloudflare Pages _headers if present
 HEADERS_FILE="apps/web/public/_headers"
 if [[ -f "$HEADERS_FILE" ]]; then
-  # Strip the explicitly allowed 'wasm-unsafe-eval' before checking for forbidden unsafe directives
   if sed 's/wasm-unsafe-eval//g' "$HEADERS_FILE" | grep -niE "unsafe-inline|unsafe-eval"; then
     fail "Forbidden unsafe-inline or unsafe-eval directive detected in $HEADERS_FILE!"
   else
@@ -82,8 +74,7 @@ else
   info "$HEADERS_FILE not created yet — skipping header verification"
 fi
 
-# Check for accidentally committed .env files or raw secret keys
-if find . -maxdepth 3 -name ".env" -o -name ".env.local" -o -name ".env.production" | grep -q .; then
+if find . -maxdepth 3 \( -name ".env" -o -name ".env.local" -o -name ".env.production" \) | grep -q .; then
   fail "Committed .env secret file detected! Remove it and add to .gitignore."
 else
   pass "No .env secret files found"
@@ -164,9 +155,7 @@ if [[ -f "apps/web/package.json" ]]; then
   (
     cd apps/web
     pnpm install --frozen-lockfile || pnpm install
-    if pnpm exec tsc --noEmit; then
-      true
-    fi
+    pnpm exec tsc --noEmit
     if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
       pnpm test -- --run
     fi
