@@ -34,9 +34,9 @@ jobs:
           --health-retries 10
 
     env:
-      DATABASE_URL: postgres://postgres:postgres@localhost:5432/phantom_snap_test
-      ALLOWED_ORIGIN: [https://phantom-snap.pages.dev](https://phantom-snap.pages.dev)
-      RUST_BACKTRACE: 1
+      DATABASE_URL: "postgres://postgres:postgres@localhost:5432/phantom_snap_test"
+      ALLOWED_ORIGIN: "https://phantom-snap.pages.dev"
+      RUST_BACKTRACE: "1"
       CARGO_TERM_COLOR: always
 
     steps:
