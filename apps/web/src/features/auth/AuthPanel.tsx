@@ -4,6 +4,14 @@ import type { VaultKdf } from "../../workers/vault";
 
 export type AuthMode = "register" | "login";
 
+export type AuthBusyStep =
+  | "contacting"
+  | "waiting-passkey"
+  | "verifying"
+  | "unlocking"
+  | "locking"
+  | "logging-out";
+
 export interface LockedVaultInfo {
   initialized: boolean;
   kdf: VaultKdf | null;
@@ -16,7 +24,9 @@ export interface UnlockedVaultInfo {
 
 export interface SignedOutPanelProps {
   busy: boolean;
+  busyStep: AuthBusyStep | null;
   error: string | null;
+  onModeChange?: () => void;
   onSubmitPasskey: (mode: AuthMode, username: string) => Promise<void>;
 }
 
@@ -26,9 +36,23 @@ function formatKdfLabel(kdf: VaultKdf): string {
   return kdf === "webauthn-prf" ? "WebAuthn PRF" : "Local Vault PIN";
 }
 
+function formatPasskeyBusyLabel(busyStep: AuthBusyStep | null): string {
+  switch (busyStep) {
+    case "contacting":
+      return "Contacting server…";
+    case "verifying":
+      return "Verifying…";
+    case "waiting-passkey":
+    default:
+      return "Waiting for passkey…";
+  }
+}
+
 export function SignedOutPanel({
   busy,
+  busyStep,
   error,
+  onModeChange,
   onSubmitPasskey,
 }: SignedOutPanelProps) {
   const [mode, setMode] = useState<AuthMode>("login");
@@ -37,9 +61,24 @@ export function SignedOutPanel({
 
   const displayedError = validationError ?? error;
 
+  function switchMode(nextMode: AuthMode) {
+    if (busy) {
+      return;
+    }
+    setMode(nextMode);
+    setValidationError(null);
+    onModeChange?.();
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (busy) {
+      return;
+    }
     const trimmed = username.trim();
+    if (trimmed !== username) {
+      setUsername(trimmed);
+    }
     if (!USERNAME_PATTERN.test(trimmed)) {
       setValidationError(
         "Username must be 3–32 characters using letters, digits, '_' or '-'.",
@@ -58,10 +97,7 @@ export function SignedOutPanel({
           role="tab"
           aria-selected={mode === "login"}
           className={mode === "login" ? "tab-button tab-button-active" : "tab-button"}
-          onClick={() => {
-            setMode("login");
-            setValidationError(null);
-          }}
+          onClick={() => switchMode("login")}
           disabled={busy}
         >
           Sign In
@@ -73,10 +109,7 @@ export function SignedOutPanel({
           className={
             mode === "register" ? "tab-button tab-button-active" : "tab-button"
           }
-          onClick={() => {
-            setMode("register");
-            setValidationError(null);
-          }}
+          onClick={() => switchMode("register")}
           disabled={busy}
         >
           Create Account
@@ -92,6 +125,9 @@ export function SignedOutPanel({
           name="username"
           type="text"
           className="text-input"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
           autoComplete="username webauthn"
           placeholder="e.g. alice_01"
           minLength={3}
@@ -106,19 +142,19 @@ export function SignedOutPanel({
           <code>-</code>. Secured with a hardware-backed passkey.
         </p>
 
+        <button type="submit" className="primary-button" disabled={busy}>
+          {busy
+            ? formatPasskeyBusyLabel(busyStep)
+            : mode === "register"
+              ? "Create Account with Passkey"
+              : "Sign In with Passkey"}
+        </button>
+
         {displayedError && (
           <p className="form-error" role="alert">
             {displayedError}
           </p>
         )}
-
-        <button type="submit" className="primary-button" disabled={busy}>
-          {busy
-            ? "Waiting for passkey…"
-            : mode === "register"
-              ? "Create Account with Passkey"
-              : "Sign In with Passkey"}
-        </button>
       </form>
     </section>
   );

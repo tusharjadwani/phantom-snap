@@ -430,10 +430,10 @@ async fn register_start_validates_checks_citext_conflict_and_includes_prf() {
         .get("challenge_id")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|s| !s.is_empty()));
-    assert!(json
-        .pointer("/publicKey/extensions/prf/eval/first")
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|s| !s.is_empty()));
+    assert_eq!(
+        json.pointer("/publicKey/extensions/prf"),
+        Some(&serde_json::json!({}))
+    );
 
     // Unknown user login/start returns 401.
     let unknown_login = app
