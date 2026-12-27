@@ -1,0 +1,36 @@
+/* tslint:disable */
+/* eslint-disable */
+export const memory: WebAssembly.Memory;
+export const __wbg_mediaencryptresult_free: (a: number, b: number) => void;
+export const __wbg_mlsclient_free: (a: number, b: number) => void;
+export const crypto_core_version: () => [number, number];
+export const crypto_wasm_version: () => [number, number];
+export const decrypt_media_blob_wasm: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number) => [number, number, number, number];
+export const derive_vault_key_argon2id: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+export const encrypt_media_blob_wasm: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const mediaencryptresult_ciphertext: (a: number) => [number, number];
+export const mediaencryptresult_iv: (a: number) => [number, number];
+export const mediaencryptresult_key: (a: number) => [number, number];
+export const mediaencryptresult_sha256: (a: number) => [number, number];
+export const mlsclient_add_members: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+export const mlsclient_create_group: (a: number, b: number, c: number) => [number, number, number, number];
+export const mlsclient_create_identity: (a: number, b: number, c: number, d: number) => [number, number, number];
+export const mlsclient_device_id: (a: number) => [number, number];
+export const mlsclient_encrypt_application_message: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+export const mlsclient_export_snapshot: (a: number) => [number, number, number, number];
+export const mlsclient_generate_key_packages: (a: number, b: number) => [number, number, number, number];
+export const mlsclient_identity_pub_key: (a: number) => [number, number];
+export const mlsclient_import_snapshot: (a: number, b: number) => [number, number, number];
+export const mlsclient_join_group_from_welcome: (a: number, b: number, c: number) => [number, number, number, number];
+export const mlsclient_process_incoming_message: (a: number, b: number, c: number, d: number, e: number) => [number, number, number, number];
+export const mlsclient_self_update: (a: number, b: number, c: number) => [number, number, number, number];
+export const mlsclient_signature_pub_key: (a: number) => [number, number];
+export const mlsclient_user_id: (a: number) => [number, number];
+export const __wbindgen_exn_store: (a: number) => void;
+export const __externref_table_alloc: () => number;
+export const __wbindgen_externrefs: WebAssembly.Table;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
+export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __externref_table_dealloc: (a: number) => void;
+export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_start: () => void;

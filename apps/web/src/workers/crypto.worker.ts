@@ -3,6 +3,16 @@ import {
   createVaultEngine,
   type VaultKdf,
 } from "./vault";
+import {
+  createMlsIdentity,
+  decryptMediaBlobWasm,
+  deriveVaultKeyArgon2idWasm,
+  encryptMediaBlobWasm,
+  getCryptoWasmVersion,
+  importMlsSnapshot,
+  readMlsPublicKeys,
+  type MlsClient,
+} from "./wasmCrypto";
 
 export interface WorkerPingRequest {
   id: number;
@@ -28,11 +38,43 @@ export interface WorkerLockVaultRequest {
   type: "lockVault";
 }
 
+export interface WorkerGetDevicePublicKeysRequest {
+  id: number;
+  type: "getDevicePublicKeys";
+}
+
+export interface WorkerGenerateKeyPackagesRequest {
+  id: number;
+  type: "generateKeyPackages";
+  count: number;
+}
+
+export interface WorkerEncryptMediaRequest {
+  id: number;
+  type: "encryptMedia";
+  plaintext: Uint8Array<ArrayBuffer>;
+  aad: Uint8Array<ArrayBuffer>;
+}
+
+export interface WorkerDecryptMediaRequest {
+  id: number;
+  type: "decryptMedia";
+  ciphertext: Uint8Array<ArrayBuffer>;
+  key: Uint8Array<ArrayBuffer>;
+  iv: Uint8Array<ArrayBuffer>;
+  sha256: Uint8Array<ArrayBuffer>;
+  aad: Uint8Array<ArrayBuffer>;
+}
+
 export type CryptoWorkerRequest =
   | WorkerPingRequest
   | WorkerGetVaultStatusRequest
   | WorkerUnlockVaultRequest
-  | WorkerLockVaultRequest;
+  | WorkerLockVaultRequest
+  | WorkerGetDevicePublicKeysRequest
+  | WorkerGenerateKeyPackagesRequest
+  | WorkerEncryptMediaRequest
+  | WorkerDecryptMediaRequest;
 
 export interface WorkerPongResponse {
   id: number;
@@ -62,6 +104,35 @@ export interface WorkerVaultLockedResponse {
   type: "vaultLocked";
 }
 
+export interface WorkerDevicePublicKeysResponse {
+  id: number;
+  type: "devicePublicKeys";
+  deviceId: string;
+  identityPubKeyB64: string;
+  signaturePubKeyB64: string;
+}
+
+export interface WorkerKeyPackagesGeneratedResponse {
+  id: number;
+  type: "keyPackagesGenerated";
+  keyPackagesB64: string[];
+}
+
+export interface WorkerMediaEncryptedResponse {
+  id: number;
+  type: "mediaEncrypted";
+  ciphertext: Uint8Array<ArrayBuffer>;
+  key: Uint8Array<ArrayBuffer>;
+  iv: Uint8Array<ArrayBuffer>;
+  sha256: Uint8Array<ArrayBuffer>;
+}
+
+export interface WorkerMediaDecryptedResponse {
+  id: number;
+  type: "mediaDecrypted";
+  plaintext: Uint8Array<ArrayBuffer>;
+}
+
 export interface WorkerErrorResponse {
   id: number;
   type: "error";
@@ -73,6 +144,10 @@ export type CryptoWorkerResponse =
   | WorkerVaultStatusResponse
   | WorkerVaultUnlockedResponse
   | WorkerVaultLockedResponse
+  | WorkerDevicePublicKeysResponse
+  | WorkerKeyPackagesGeneratedResponse
+  | WorkerMediaEncryptedResponse
+  | WorkerMediaDecryptedResponse
   | WorkerErrorResponse;
 
 interface WorkerScopeLike {
@@ -80,27 +155,80 @@ interface WorkerScopeLike {
     type: "message",
     listener: (event: MessageEvent<CryptoWorkerRequest>) => void,
   ) => void;
-  postMessage: (message: CryptoWorkerResponse) => void;
+  postMessage: (
+    message: CryptoWorkerResponse,
+    transfer?: Transferable[],
+  ) => void;
 }
 
-const WORKER_VERSION = "0.1.0-scaffold";
+const MLS_STATE_RECORD_KEY = "mls_state";
 const workerScope = globalThis as unknown as WorkerScopeLike;
-const vault = createVaultEngine(createIndexedDbVaultStore());
+const vault = createVaultEngine(createIndexedDbVaultStore(), {
+  deriveArgon2idKey: deriveVaultKeyArgon2idWasm,
+});
+
+let activeMlsClient: MlsClient | null = null;
+let activeDeviceId: string | null = null;
+
+function clearActiveMls(): void {
+  if (activeMlsClient) {
+    try {
+      activeMlsClient.free();
+    } finally {
+      activeMlsClient = null;
+    }
+  }
+  activeDeviceId = null;
+}
+
+function requireUnlockedMls(): { client: MlsClient; deviceId: string } {
+  if (!activeMlsClient || !activeDeviceId) {
+    throw new Error("Vault is locked");
+  }
+  return { client: activeMlsClient, deviceId: activeDeviceId };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const chunk = bytes.subarray(offset, offset + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+async function persistMlsSnapshot(client: MlsClient): Promise<void> {
+  const snapshot = client.export_snapshot();
+  try {
+    await vault.writeState(MLS_STATE_RECORD_KEY, snapshot);
+  } finally {
+    snapshot.fill(0);
+  }
+}
 
 function toErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Crypto worker error";
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (typeof error === "string" && error.length > 0) {
+    return error;
+  }
+  return "Crypto worker error";
 }
 
 async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
   try {
     switch (message.type) {
-      case "ping":
+      case "ping": {
+        const version = await getCryptoWasmVersion();
         workerScope.postMessage({
           id: message.id,
           type: "pong",
-          version: WORKER_VERSION,
+          version,
         });
         return;
+      }
 
       case "getVaultStatus": {
         const status = await vault.getVaultStatus(message.userId);
@@ -113,11 +241,36 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
       }
 
       case "unlockVault": {
+        clearActiveMls();
         const result = await vault.unlockVault({
           userId: message.userId,
           prfBytes: message.prfBytes,
           pin: message.pin,
         });
+
+        try {
+          const existingSnapshot = await vault.readState(MLS_STATE_RECORD_KEY);
+          if (existingSnapshot) {
+            try {
+              activeMlsClient = await importMlsSnapshot(existingSnapshot);
+            } finally {
+              existingSnapshot.fill(0);
+            }
+          } else {
+            const freshClient = await createMlsIdentity(
+              message.userId,
+              result.deviceId,
+            );
+            activeMlsClient = freshClient;
+            await persistMlsSnapshot(freshClient);
+          }
+          activeDeviceId = result.deviceId;
+        } catch (mlsError: unknown) {
+          clearActiveMls();
+          vault.lockVault();
+          throw mlsError;
+        }
+
         workerScope.postMessage({
           id: message.id,
           type: "vaultUnlocked",
@@ -129,16 +282,102 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
       }
 
       case "lockVault":
+        clearActiveMls();
         vault.lockVault();
         workerScope.postMessage({
           id: message.id,
           type: "vaultLocked",
         });
         return;
+
+      case "getDevicePublicKeys": {
+        const { client, deviceId } = requireUnlockedMls();
+        const pubKeys = readMlsPublicKeys(client);
+        workerScope.postMessage({
+          id: message.id,
+          type: "devicePublicKeys",
+          deviceId,
+          identityPubKeyB64: bytesToBase64(pubKeys.identityPubKey),
+          signaturePubKeyB64: bytesToBase64(pubKeys.signaturePubKey),
+        });
+        return;
+      }
+
+      case "generateKeyPackages": {
+        const { client } = requireUnlockedMls();
+        const rawJson = client.generate_key_packages(message.count);
+        const keyPackagesB64 = JSON.parse(rawJson) as string[];
+        await persistMlsSnapshot(client);
+        workerScope.postMessage({
+          id: message.id,
+          type: "keyPackagesGenerated",
+          keyPackagesB64,
+        });
+        return;
+      }
+
+      case "encryptMedia": {
+        requireUnlockedMls();
+        try {
+          const encrypted = await encryptMediaBlobWasm(
+            message.plaintext,
+            message.aad,
+          );
+          workerScope.postMessage(
+            {
+              id: message.id,
+              type: "mediaEncrypted",
+              ciphertext: encrypted.ciphertext,
+              key: encrypted.key,
+              iv: encrypted.iv,
+              sha256: encrypted.sha256,
+            },
+            [
+              encrypted.ciphertext.buffer,
+              encrypted.key.buffer,
+              encrypted.iv.buffer,
+              encrypted.sha256.buffer,
+            ],
+          );
+        } finally {
+          message.plaintext.fill(0);
+        }
+        return;
+      }
+
+      case "decryptMedia": {
+        requireUnlockedMls();
+        try {
+          const plaintext = await decryptMediaBlobWasm(
+            message.ciphertext,
+            message.key,
+            message.iv,
+            message.sha256,
+            message.aad,
+          );
+          workerScope.postMessage(
+            {
+              id: message.id,
+              type: "mediaDecrypted",
+              plaintext,
+            },
+            [plaintext.buffer],
+          );
+        } finally {
+          message.key.fill(0);
+        }
+        return;
+      }
     }
   } catch (error: unknown) {
     if (message.type === "unlockVault" && message.prfBytes) {
       message.prfBytes.fill(0);
+    }
+    if (message.type === "encryptMedia") {
+      message.plaintext.fill(0);
+    }
+    if (message.type === "decryptMedia") {
+      message.key.fill(0);
     }
     workerScope.postMessage({
       id: message.id,
@@ -148,10 +387,15 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
   }
 }
 
+let messageQueue: Promise<void> = Promise.resolve();
+
 workerScope.addEventListener("message", (event) => {
   const message = event.data;
   if (!message || typeof message.id !== "number") {
     return;
   }
-  void handleMessage(message);
+  messageQueue = messageQueue.then(
+    () => handleMessage(message),
+    () => handleMessage(message),
+  );
 });

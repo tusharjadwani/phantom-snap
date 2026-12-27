@@ -1,8 +1,13 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use wasm_bindgen::prelude::*;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-const CRYPTO_CORE_VERSION: &str = "0.1.0-scaffold";
+pub mod media;
+pub mod mls;
+
+pub use mls::{MlsClient, MlsEngine};
+
+const CRYPTO_CORE_VERSION: &str = "0.2.0-openmls";
 const MIN_PASSWORD_LEN: usize = 8;
 const MIN_SALT_LEN: usize = 16;
 const ARGON2ID_M_COST_KIB: u32 = 32_768;
@@ -10,9 +15,15 @@ const ARGON2ID_T_COST: u32 = 3;
 const ARGON2ID_P_COST: u32 = 1;
 const VAULT_KEY_LEN: usize = 32;
 
-/// Returns the version identifier for the PhantomSnap crypto WASM scaffold.
+/// Returns the version identifier for the PhantomSnap crypto WASM core.
 #[wasm_bindgen]
 pub fn crypto_core_version() -> String {
+    CRYPTO_CORE_VERSION.to_string()
+}
+
+/// Returns the version identifier for the PhantomSnap crypto WASM core.
+#[wasm_bindgen]
+pub fn crypto_wasm_version() -> String {
     CRYPTO_CORE_VERSION.to_string()
 }
 
@@ -55,13 +66,79 @@ pub fn derive_vault_key_argon2id(password: &[u8], salt: &[u8]) -> Result<Vec<u8>
     derive_vault_key_argon2id_bytes(password, salt).map_err(JsValue::from_str)
 }
 
+/// WASM handle for an encrypted media blob. Dropping this handle zeroizes the
+/// internal AES-256 key buffer in WASM linear memory.
+#[wasm_bindgen]
+pub struct MediaEncryptResult {
+    ciphertext: Vec<u8>,
+    key: Zeroizing<[u8; media::MEDIA_KEY_LEN]>,
+    iv: [u8; media::MEDIA_IV_LEN],
+    sha256: [u8; media::MEDIA_SHA256_LEN],
+}
+
+#[wasm_bindgen]
+impl MediaEncryptResult {
+    #[wasm_bindgen(getter)]
+    pub fn ciphertext(&self) -> Vec<u8> {
+        self.ciphertext.clone()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn key(&self) -> Vec<u8> {
+        self.key.as_ref().to_vec()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn iv(&self) -> Vec<u8> {
+        self.iv.to_vec()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn sha256(&self) -> Vec<u8> {
+        self.sha256.to_vec()
+    }
+}
+
+/// Encrypts a media blob with a fresh CSPRNG AES-256-GCM key and 96-bit IV,
+/// returning ciphertext, key, IV, and SHA-256 digest of the ciphertext.
+#[wasm_bindgen]
+pub fn encrypt_media_blob_wasm(
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<MediaEncryptResult, JsValue> {
+    let encrypted = media::encrypt_media_blob(plaintext, aad).map_err(JsValue::from_str)?;
+    Ok(MediaEncryptResult {
+        ciphertext: encrypted.ciphertext,
+        key: encrypted.key,
+        iv: encrypted.iv,
+        sha256: encrypted.sha256,
+    })
+}
+
+/// Verifies `SHA-256(ciphertext)` in constant time before decrypting with
+/// AES-256-GCM and the bound `aad`.
+#[wasm_bindgen]
+pub fn decrypt_media_blob_wasm(
+    ciphertext: &[u8],
+    key: &[u8],
+    iv: &[u8],
+    expected_sha256: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    media::decrypt_media_blob(ciphertext, key, iv, expected_sha256, aad).map_err(JsValue::from_str)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{crypto_core_version, derive_vault_key_argon2id_bytes, wipe_bytes, VAULT_KEY_LEN};
+    use super::{
+        crypto_core_version, crypto_wasm_version, derive_vault_key_argon2id_bytes, wipe_bytes,
+        VAULT_KEY_LEN,
+    };
 
     #[test]
-    fn returns_scaffold_version() {
-        assert_eq!(crypto_core_version(), "0.1.0-scaffold");
+    fn returns_openmls_version() {
+        assert_eq!(crypto_core_version(), "0.2.0-openmls");
+        assert_eq!(crypto_wasm_version(), "0.2.0-openmls");
     }
 
     #[test]
