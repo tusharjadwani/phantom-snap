@@ -32,7 +32,6 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
   const [expired, setExpired] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedPairing, setCopiedPairing] = useState(false);
-  const [copiedFull, setCopiedFull] = useState(false);
 
   const onLinkedRef = useRef(onLinked);
   onLinkedRef.current = onLinked;
@@ -47,7 +46,6 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
     setError(null);
     setExpired(false);
     setCopiedPairing(false);
-    setCopiedFull(false);
     setLink(null);
 
     try {
@@ -166,19 +164,6 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
     }
   }
 
-  async function handleCopyFullCode() {
-    if (!qrPayload) {
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(qrPayload);
-      setCopiedFull(true);
-      window.setTimeout(() => setCopiedFull(false), 2_000);
-    } catch {
-      setError("Could not copy automatically. Please copy the code manually.");
-    }
-  }
-
   return (
     <div className="device-link-panel">
       <p className="field-hint">
@@ -196,20 +181,9 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
           </div>
 
           <div className="verification-box">
-            <span className="meta-label">
-              Pairing Code (type on your signed-in device)
-            </span>
-            <strong className="pairing-code-value" aria-label="Pairing code">
+            <span className="meta-label">Link Code</span>
+            <strong className="pairing-code-value" aria-label="Link code">
               {link.pairing_code}
-            </strong>
-          </div>
-
-          <div className="verification-box">
-            <span className="meta-label">
-              Verification Code (confirm both screens match)
-            </span>
-            <strong className="verification-code" aria-label="Verification code">
-              {link.verification_code}
             </strong>
             <span className="field-hint">Expires in {remainingSecs}s</span>
           </div>
@@ -220,7 +194,7 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
               className="secondary-button"
               onClick={() => void handleCopyPairingCode()}
             >
-              {copiedPairing ? "Copied!" : "Copy Pairing Code"}
+              {copiedPairing ? "Copied!" : "Copy Code"}
             </button>
             <button
               type="button"
@@ -230,14 +204,6 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
               Refresh Code
             </button>
           </div>
-
-          <button
-            type="button"
-            className="ghost-button"
-            onClick={() => void handleCopyFullCode()}
-          >
-            {copiedFull ? "Full Link Code Copied!" : "Copy Full Link Code"}
-          </button>
         </div>
       )}
 

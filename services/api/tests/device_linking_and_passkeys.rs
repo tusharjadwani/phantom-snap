@@ -124,7 +124,8 @@ async fn qr_device_linking_full_lifecycle_and_single_use_enforcement() {
     let start: DeviceLinkStartResponse =
         serde_json::from_slice(&start_bytes).expect("parse DeviceLinkStartResponse");
     assert_eq!(start.expires_in_secs, 90);
-    assert_eq!(start.verification_code.len(), 7);
+    assert_eq!(start.pairing_code.len(), 9);
+    assert_eq!(start.pairing_code.as_bytes()[4], b'-');
 
     // 2. Poll before approval returns pending.
     let poll_pending_body = serde_json::json!({
@@ -218,7 +219,7 @@ async fn qr_device_linking_full_lifecycle_and_single_use_enforcement() {
         .expect("send wrong poll");
     assert_eq!(wrong_poll.status(), StatusCode::BAD_REQUEST);
 
-    // 4. Inspect with valid approve_code returns matching verification_code.
+    // 4. Inspect with valid approve_code returns matching pairing_code.
     let inspect_resp = app
         .clone()
         .oneshot(
@@ -247,7 +248,7 @@ async fn qr_device_linking_full_lifecycle_and_single_use_enforcement() {
         .to_bytes();
     let inspected: DeviceLinkInspectResponse =
         serde_json::from_slice(&inspect_bytes).expect("parse DeviceLinkInspectResponse");
-    assert_eq!(inspected.verification_code, start.verification_code);
+    assert_eq!(inspected.pairing_code, start.pairing_code);
 
     // 5. Approve link request.
     let approve_resp = app
@@ -630,7 +631,7 @@ async fn short_pairing_code_lifecycle_wrong_code_and_rate_limit() {
         .to_bytes();
     let inspected: DeviceLinkInspectResponse =
         serde_json::from_slice(&inspect_bytes).expect("parse DeviceLinkInspectResponse");
-    assert_eq!(inspected.verification_code, start.verification_code);
+    assert_eq!(inspected.pairing_code, start.pairing_code);
 
     // 4. Approve using lowercase no-hyphen input returns 204 No Content.
     let approve_resp = app

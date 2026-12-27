@@ -131,7 +131,6 @@ describe("DeviceLinkPanel", () => {
           poll_secret: SAMPLE_POLL_SECRET,
           approve_code: SAMPLE_APPROVE_CODE,
           pairing_code: SAMPLE_PAIRING_CODE,
-          verification_code: "482-910",
           expires_in_secs: 90,
         });
       }
@@ -162,10 +161,12 @@ describe("DeviceLinkPanel", () => {
       await Promise.resolve();
     });
 
+    expect(screen.getByText("Link Code")).toBeTruthy();
     expect(screen.getByText(SAMPLE_PAIRING_CODE)).toBeTruthy();
-    expect(screen.getByText("482-910")).toBeTruthy();
+    expect(screen.queryByText("Verification Code")).toBeNull();
     expect(screen.getByText(/any signed-in device/i)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Copy Pairing Code" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy Code" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Copy Full Link Code" })).toBeNull();
 
     // First poll: pending
     await act(async () => {
@@ -227,7 +228,7 @@ describe("DevicesAndPasskeysPanel", () => {
       }
       if (url.endsWith("/api/v1/auth/link/inspect") && method === "POST") {
         return jsonResponse({
-          verification_code: "654-321",
+          pairing_code: SAMPLE_PAIRING_CODE,
           expires_in_secs: 75,
         });
       }
@@ -239,7 +240,7 @@ describe("DevicesAndPasskeysPanel", () => {
         const body = JSON.parse(String(init?.body ?? "{}"));
         expect(body).toEqual({ pairing_code: "AB23-CD45" });
         return jsonResponse({
-          verification_code: "999-111",
+          pairing_code: SAMPLE_PAIRING_CODE,
           expires_in_secs: 70,
         });
       }
@@ -271,12 +272,15 @@ describe("DevicesAndPasskeysPanel", () => {
 
     render(<DevicesAndPasskeysPanel authMethod="device-link" />);
 
-    // Single passkey: Remove button is disabled.
+    // Single passkey: Remove button is disabled with explanatory title.
     const removeButtonsInitial = await screen.findAllByRole("button", {
       name: "Remove",
     });
     expect(removeButtonsInitial).toHaveLength(1);
     expect((removeButtonsInitial[0] as HTMLButtonElement).disabled).toBe(true);
+    expect(removeButtonsInitial[0].getAttribute("title")).toBe(
+      "At least one passkey is required",
+    );
 
     // Add a second passkey.
     fireEvent.change(screen.getByLabelText("Device Label"), {
@@ -309,7 +313,10 @@ describe("DevicesAndPasskeysPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verify Code" }));
 
     await waitFor(() => {
-      expect(screen.getByText("654-321")).toBeTruthy();
+      expect(
+        screen.getByText(/Confirm this code matches your other device:/i),
+      ).toBeTruthy();
+      expect(screen.getByText(SAMPLE_PAIRING_CODE)).toBeTruthy();
     });
     expect(approvePayloadCalled).toBe(false);
 
@@ -323,7 +330,10 @@ describe("DevicesAndPasskeysPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Verify Code" }));
 
     await waitFor(() => {
-      expect(screen.getByText("999-111")).toBeTruthy();
+      expect(
+        screen.getByText(/verified\. Tap Approve Device to sign in\./i),
+      ).toBeTruthy();
+      expect(screen.getByText(SAMPLE_PAIRING_CODE)).toBeTruthy();
     });
     expect(approveCodeCalled).toBe(false);
 

@@ -109,12 +109,11 @@ export interface DeviceLinkStartResponse {
   poll_secret: string;
   approve_code: string;
   pairing_code: string;
-  verification_code: string;
   expires_in_secs: number;
 }
 
 export interface DeviceLinkInspectResponse {
-  verification_code: string;
+  pairing_code: string;
   expires_in_secs: number;
 }
 

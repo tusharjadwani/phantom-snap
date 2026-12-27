@@ -750,6 +750,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
                 className="primary-button"
                 onClick={() => void handleSavePromptPasskey()}
                 disabled={promptBusy || promptLabel.trim().length === 0}
+                aria-busy={promptBusy}
               >
                 {promptBusy ? "Saving Passkey…" : "Yes, Save Passkey"}
               </button>
@@ -841,6 +842,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
             className="ghost-button"
             onClick={() => void handleCheckApiHealth()}
             disabled={apiState.kind === "checking"}
+            aria-busy={apiState.kind === "checking"}
           >
             {apiState.kind === "checking" ? "Checking…" : "Check API Health"}
           </button>
