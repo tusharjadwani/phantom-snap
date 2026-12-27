@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::RwLock;
 use wasm_bindgen::prelude::*;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const MLS_CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 const MAX_KEY_PACKAGE_BATCH: u32 = 50;
@@ -23,6 +23,20 @@ const SNAPSHOT_VERSION: u8 = 1;
 struct SnapshotProvider {
     crypto: RustCrypto,
     storage: MemoryStorage,
+}
+
+impl Drop for SnapshotProvider {
+    fn drop(&mut self) {
+        let mut map = self
+            .storage
+            .values
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (mut key, mut value) in map.drain() {
+            key.zeroize();
+            value.zeroize();
+        }
+    }
 }
 
 impl OpenMlsProvider for SnapshotProvider {
@@ -105,10 +119,10 @@ struct MlsSnapshot {
 
 impl Drop for MlsSnapshot {
     fn drop(&mut self) {
-        self.identity_priv_key.iter_mut().for_each(|b| *b = 0);
+        self.identity_priv_key.zeroize();
         for (k, v) in &mut self.storage_entries {
-            k.iter_mut().for_each(|b| *b = 0);
-            v.iter_mut().for_each(|b| *b = 0);
+            k.zeroize();
+            v.zeroize();
         }
     }
 }

@@ -68,6 +68,9 @@ pub fn decrypt_media_blob(
     expected_sha256: &[u8],
     aad: &[u8],
 ) -> Result<Vec<u8>, &'static str> {
+    if ciphertext.len() > MAX_MEDIA_PLAINTEXT_BYTES + 16 {
+        return Err("media ciphertext exceeds maximum allowed size");
+    }
     if key.len() != MEDIA_KEY_LEN {
         return Err("media key must be 32 bytes");
     }
@@ -234,5 +237,19 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.contains("50 MiB"));
+    }
+
+    #[test]
+    fn media_rejects_oversized_ciphertext_before_sha256() {
+        let oversized = vec![0_u8; MAX_MEDIA_PLAINTEXT_BYTES + 17];
+        let err = decrypt_media_blob(
+            &oversized,
+            &[0_u8; MEDIA_KEY_LEN],
+            &[0_u8; MEDIA_IV_LEN],
+            &[0_u8; MEDIA_SHA256_LEN],
+            b"aad",
+        )
+        .expect_err("oversized ciphertext must fail");
+        assert!(err.contains("maximum allowed size"));
     }
 }

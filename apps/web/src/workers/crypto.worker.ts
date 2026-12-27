@@ -387,10 +387,15 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
   }
 }
 
+let messageQueue: Promise<void> = Promise.resolve();
+
 workerScope.addEventListener("message", (event) => {
   const message = event.data;
   if (!message || typeof message.id !== "number") {
     return;
   }
-  void handleMessage(message);
+  messageQueue = messageQueue.then(
+    () => handleMessage(message),
+    () => handleMessage(message),
+  );
 });
