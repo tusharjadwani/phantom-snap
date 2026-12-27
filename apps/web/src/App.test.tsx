@@ -70,7 +70,90 @@ describe("App", () => {
     expect(
       await screen.findByRole("button", { name: "Sign In with Passkey" }),
     ).toBeDefined();
+
+    const usernameInput = screen.getByLabelText("Username") as HTMLInputElement;
+    expect(usernameInput.getAttribute("autocapitalize")).toBe("none");
+    expect(usernameInput.getAttribute("autocorrect")).toBe("off");
+    expect(usernameInput.getAttribute("spellcheck")).toBe("false");
+    expect(usernameInput.getAttribute("autocomplete")).toBe("username webauthn");
     expect(mockClient.ping).toHaveBeenCalledTimes(1);
+  });
+
+  it("trims whitespace from username and renders visible WebAuthn error alert on failed sign-in", async () => {
+    Object.defineProperty(window, "crossOriginIsolated", {
+      value: true,
+      configurable: true,
+    });
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        statusText: "Unauthorized",
+        headers: new Headers(),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({
+          challenge_id: "chal-1",
+          publicKey: {
+            challenge: "AQIDBA",
+            rpId: "localhost",
+            allowCredentials: [
+              { id: "BQYHCA", type: "public-key", transports: ["internal"] },
+            ],
+            extensions: {
+              prf: {
+                eval: { first: "cGhhbnRvbS1zbmFwLXZhdWx0LXYx" },
+              },
+            },
+          },
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    Object.defineProperty(navigator, "credentials", {
+      value: {
+        get: vi
+          .fn()
+          .mockRejectedValueOnce(
+            new DOMException("Passkey prompt was dismissed.", "NotAllowedError"),
+          ),
+      },
+      configurable: true,
+    });
+
+    const mockClient = createMockWorkerClient();
+    render(<App workerClientFactory={() => mockClient} />);
+
+    const usernameInput = await screen.findByLabelText("Username");
+    fireEvent.change(usernameInput, { target: { value: "  alice_01  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign In with Passkey" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain(
+      "NotAllowedError: Passkey prompt was dismissed.",
+    );
+
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/v1/auth/login/start", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ username: "alice_01" }),
+    });
+
+    // Switching tabs clears stale error alert and stays interactive.
+    fireEvent.click(screen.getByRole("tab", { name: "Create Account" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Create Account with Passkey" }),
+    ).toBeDefined();
   });
 
   it("warns when window.crossOriginIsolated is false", async () => {

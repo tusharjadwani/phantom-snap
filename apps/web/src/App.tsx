@@ -3,6 +3,7 @@ import {
   SignedOutPanel,
   VaultLockedPanel,
   VaultUnlockedPanel,
+  type AuthBusyStep,
   type AuthMode,
   type LockedVaultInfo,
   type UnlockedVaultInfo,
@@ -91,6 +92,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
     kind: "loading",
   });
   const [authBusy, setAuthBusy] = useState(false);
+  const [authBusyStep, setAuthBusyStep] = useState<AuthBusyStep | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -232,15 +234,19 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
   }
 
   async function handlePasskeyAuth(mode: AuthMode, username: string) {
+    const trimmedUsername = username.trim();
     setAuthBusy(true);
+    setAuthBusyStep("contacting");
     setAuthError(null);
     let prfBytes: Uint8Array | null = null;
 
     try {
       if (mode === "register") {
-        const challenge = await registerStart(username);
+        const challenge = await registerStart(trimmedUsername);
+        setAuthBusyStep("waiting-passkey");
         const ceremony = await createPasskeyCredential(challenge.publicKey);
         prfBytes = ceremony.prfBytes;
+        setAuthBusyStep("verifying");
         const user = await registerFinish(
           challenge.challenge_id,
           ceremony.credential,
@@ -253,9 +259,11 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           "Passkey registered. Unlock your vault with your passkey or create a Local Vault PIN.",
         );
       } else {
-        const challenge = await loginStart(username);
+        const challenge = await loginStart(trimmedUsername);
+        setAuthBusyStep("waiting-passkey");
         const ceremony = await getPasskeyCredential(challenge.publicKey);
         prfBytes = ceremony.prfBytes;
+        setAuthBusyStep("verifying");
         const user = await loginFinish(
           challenge.challenge_id,
           ceremony.credential,
@@ -282,6 +290,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         prfBytes.fill(0);
       }
       setAuthBusy(false);
+      setAuthBusyStep(null);
     }
   }
 
@@ -441,7 +450,9 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       {authState.kind === "signedOut" && (
         <SignedOutPanel
           busy={authBusy}
+          busyStep={authBusyStep}
           error={authError}
+          onModeChange={() => setAuthError(null)}
           onSubmitPasskey={handlePasskeyAuth}
         />
       )}

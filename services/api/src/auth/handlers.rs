@@ -175,11 +175,34 @@ pub fn validate_username(username: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Splices the W3C WebAuthn Level 3 `prf` extension into `publicKey.extensions`.
+/// Enables the W3C WebAuthn Level 3 `prf` capability during registration.
+///
+/// Sending an empty `prf: {}` object allows authenticators (including desktop
+/// and Android Credential Manager providers) to enable PRF on the credential
+/// without rejecting creation on an `eval` payload.
+fn inject_prf_registration_extension(challenge: &mut Value) -> Result<(), StatusCode> {
+    let public_key = challenge
+        .get_mut("publicKey")
+        .and_then(Value::as_object_mut)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let extensions = public_key
+        .entry("extensions")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+
+    let ext_map = extensions
+        .as_object_mut()
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    ext_map.insert("prf".to_string(), serde_json::json!({}));
+    Ok(())
+}
+
+/// Splices the W3C WebAuthn Level 3 `prf.eval.first` salt into authentication options.
 ///
 /// `webauthn-rs` 0.5 only exposes CTAP2 `hmac-secret` directly, so we attach the
 /// `prf` input block onto the serialized options JSON before returning it.
-fn inject_prf_extension(challenge: &mut Value) -> Result<(), StatusCode> {
+fn inject_prf_authentication_extension(challenge: &mut Value) -> Result<(), StatusCode> {
     let salt_b64 = URL_SAFE_NO_PAD.encode(PRF_EXTENSION_SALT);
     let public_key = challenge
         .get_mut("publicKey")
@@ -281,7 +304,7 @@ async fn register_start(
         }
     };
 
-    if let Err(status) = inject_prf_extension(&mut challenge_json) {
+    if let Err(status) = inject_prf_registration_extension(&mut challenge_json) {
         return json_error(status, "internal error");
     }
 
@@ -492,7 +515,7 @@ async fn login_start(
         }
     };
 
-    if let Err(status) = inject_prf_extension(&mut challenge_json) {
+    if let Err(status) = inject_prf_authentication_extension(&mut challenge_json) {
         return json_error(status, "internal error");
     }
 
@@ -679,4 +702,57 @@ async fn me(user: AuthenticatedUser) -> Json<AuthUserResponse> {
         username: user.username,
         tier: user.tier,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        inject_prf_authentication_extension, inject_prf_registration_extension, validate_username,
+        PRF_EXTENSION_SALT,
+    };
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    #[test]
+    fn registration_prf_extension_is_empty_object() {
+        let mut challenge = serde_json::json!({
+            "publicKey": {
+                "challenge": "abc"
+            }
+        });
+
+        inject_prf_registration_extension(&mut challenge)
+            .expect("inject registration PRF extension");
+
+        assert_eq!(
+            challenge.pointer("/publicKey/extensions/prf"),
+            Some(&serde_json::json!({}))
+        );
+    }
+
+    #[test]
+    fn authentication_prf_extension_includes_domain_salt() {
+        let mut challenge = serde_json::json!({
+            "publicKey": {
+                "challenge": "xyz"
+            }
+        });
+
+        inject_prf_authentication_extension(&mut challenge)
+            .expect("inject authentication PRF extension");
+
+        let expected_salt = URL_SAFE_NO_PAD.encode(PRF_EXTENSION_SALT);
+        assert_eq!(
+            challenge.pointer("/publicKey/extensions/prf/eval/first"),
+            Some(&serde_json::Value::String(expected_salt))
+        );
+    }
+
+    #[test]
+    fn validate_username_remains_strict() {
+        assert!(validate_username("alice_01").is_ok());
+        assert!(validate_username(" alice").is_err());
+        assert!(validate_username("alice ").is_err());
+        assert!(validate_username("ab").is_err());
+    }
 }
