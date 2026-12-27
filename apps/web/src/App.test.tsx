@@ -3,15 +3,46 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { CryptoWorkerClient } from "./lib/workerRpc";
 
-function createMockWorkerClient(version = "0.1.0-scaffold"): CryptoWorkerClient {
+function createMockWorkerClient(
+  overrides: Partial<CryptoWorkerClient> = {},
+): CryptoWorkerClient {
   return {
     ping: vi.fn().mockResolvedValue({
       id: 1,
       type: "pong",
-      version,
+      version: "0.1.0-scaffold",
+    }),
+    getVaultStatus: vi.fn().mockResolvedValue({
+      id: 2,
+      type: "vaultStatus",
+      initialized: false,
+      unlocked: false,
+      kdf: null,
+      deviceId: null,
+    }),
+    unlockVault: vi.fn().mockResolvedValue({
+      id: 3,
+      type: "vaultUnlocked",
+      unlocked: true,
+      deviceId: "device-uuid-1234",
+      kdf: "pin-pbkdf2-sha256",
+    }),
+    lockVault: vi.fn().mockResolvedValue({
+      id: 4,
+      type: "vaultLocked",
     }),
     terminate: vi.fn(),
+    ...overrides,
   };
+}
+
+function mockUnauthenticatedFetch() {
+  return vi.fn().mockResolvedValue({
+    ok: false,
+    status: 401,
+    statusText: "Unauthorized",
+    headers: new Headers(),
+  });
 }
 
 describe("App", () => {
@@ -21,12 +52,13 @@ describe("App", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders title, cross-origin isolation badge, and worker pong status", async () => {
+  it("renders title, cross-origin isolation badge, signed-out auth form, and worker status", async () => {
     Object.defineProperty(window, "crossOriginIsolated", {
       value: true,
       configurable: true,
     });
-    const mockClient = createMockWorkerClient("0.1.0-scaffold");
+    vi.stubGlobal("fetch", mockUnauthenticatedFetch());
+    const mockClient = createMockWorkerClient();
 
     render(<App workerClientFactory={() => mockClient} />);
 
@@ -35,6 +67,9 @@ describe("App", () => {
     ).toBeDefined();
     expect(screen.getByText("Isolated")).toBeDefined();
     expect(await screen.findByText("Ready (0.1.0-scaffold)")).toBeDefined();
+    expect(
+      await screen.findByRole("button", { name: "Sign In with Passkey" }),
+    ).toBeDefined();
     expect(mockClient.ping).toHaveBeenCalledTimes(1);
   });
 
@@ -43,6 +78,7 @@ describe("App", () => {
       value: false,
       configurable: true,
     });
+    vi.stubGlobal("fetch", mockUnauthenticatedFetch());
     const mockClient = createMockWorkerClient();
 
     render(<App workerClientFactory={() => mockClient} />);
@@ -51,16 +87,92 @@ describe("App", () => {
     expect(await screen.findByText("Ready (0.1.0-scaffold)")).toBeDefined();
   });
 
+  it("restores signed-in session into locked vault view, unlocks with Local Vault PIN, locks, and logs out", async () => {
+    Object.defineProperty(window, "crossOriginIsolated", {
+      value: true,
+      configurable: true,
+    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({
+          id: "user-123",
+          username: "alice_01",
+          tier: "free",
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 204,
+        headers: new Headers(),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const mockClient = createMockWorkerClient();
+
+    render(<App workerClientFactory={() => mockClient} />);
+
+    expect(await screen.findByRole("heading", { name: "Unlock Vault" })).toBeDefined();
+    expect(screen.getByText("@alice_01")).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Use Local Vault PIN" }));
+    fireEvent.change(screen.getByLabelText("Create Local Vault PIN"), {
+      target: { value: "super-secret-pin" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirm Local Vault PIN"), {
+      target: { value: "super-secret-pin" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Create & Unlock Vault" }),
+    );
+
+    expect(await screen.findByText("device-uuid-1234")).toBeDefined();
+    expect(screen.getByText("Local Vault PIN")).toBeDefined();
+    expect(mockClient.unlockVault).toHaveBeenCalledWith({
+      userId: "user-123",
+      pin: "super-secret-pin",
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Lock Vault" }));
+    expect(await screen.findByRole("heading", { name: "Unlock Vault" })).toBeDefined();
+    expect(mockClient.lockVault).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Log Out" }));
+    expect(
+      await screen.findByRole("button", { name: "Sign In with Passkey" }),
+    ).toBeDefined();
+    expect(mockClient.lockVault).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/v1/auth/logout", {
+      method: "POST",
+      credentials: "include",
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+      },
+    });
+  });
+
   it("checks GET /healthz with credentials when clicking the health button", async () => {
     Object.defineProperty(window, "crossOriginIsolated", {
       value: true,
       configurable: true,
     });
     const mockClient = createMockWorkerClient();
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ status: "ok", service: "phantom-snap-api" }),
-    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        statusText: "Unauthorized",
+        headers: new Headers(),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ status: "ok", service: "phantom-snap-api" }),
+      });
     vi.stubGlobal("fetch", fetchMock);
 
     render(
@@ -93,10 +205,18 @@ describe("App", () => {
     const mockClient = createMockWorkerClient();
     vi.stubGlobal(
       "fetch",
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 503,
-      }),
+      vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 401,
+          statusText: "Unauthorized",
+          headers: new Headers(),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 503,
+        }),
     );
 
     render(
@@ -109,11 +229,11 @@ describe("App", () => {
     await screen.findByText("Ready (0.1.0-scaffold)");
     fireEvent.click(screen.getByRole("button", { name: "Check API Health" }));
 
+    expect(await screen.findByRole("alert")).toBeDefined();
     expect(
-      await screen.findByRole("alert"),
-    ).toBeDefined();
-    expect(
-      screen.getByText("API check failed: HTTP 503 from http://localhost:8080/healthz"),
+      screen.getByText(
+        "API check failed: HTTP 503 from http://localhost:8080/healthz",
+      ),
     ).toBeDefined();
   });
 });

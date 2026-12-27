@@ -1,4 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import {
+  SignedOutPanel,
+  VaultLockedPanel,
+  VaultUnlockedPanel,
+  type AuthMode,
+  type LockedVaultInfo,
+  type UnlockedVaultInfo,
+} from "./features/auth/AuthPanel";
+import {
+  createPasskeyCredential,
+  getPasskeyCredential,
+} from "./features/auth/webauthn";
+import {
+  ApiError,
+  getMe,
+  loginFinish,
+  loginStart,
+  logout,
+  registerFinish,
+  registerStart,
+  type AuthUser,
+} from "./lib/api";
 import {
   createCryptoWorkerClient,
   type CryptoWorkerClient,
@@ -20,6 +42,21 @@ type ApiState =
   | { kind: "ok"; payload: HealthResponse }
   | { kind: "error"; message: string };
 
+type AuthSessionState =
+  | { kind: "loading" }
+  | { kind: "signedOut" }
+  | {
+      kind: "locked";
+      user: AuthUser;
+      vault: LockedVaultInfo;
+      notice: string | null;
+    }
+  | {
+      kind: "unlocked";
+      user: AuthUser;
+      vault: UnlockedVaultInfo;
+    };
+
 export interface AppProps {
   workerClientFactory?: () => CryptoWorkerClient;
   apiBaseUrl?: string;
@@ -32,52 +69,330 @@ function resolveApiBaseUrl(override?: string): string {
   return configured.replace(/\/+$/, "");
 }
 
+function getErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof ApiError) {
+    return error.message;
+  }
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message;
+  }
+  return fallback;
+}
+
 export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
   const isCrossOriginIsolated = Boolean(window.crossOriginIsolated);
+  const workerRef = useRef<CryptoWorkerClient | null>(null);
+
   const [workerState, setWorkerState] = useState<WorkerState>({
     kind: "checking",
   });
   const [apiState, setApiState] = useState<ApiState>({ kind: "idle" });
+  const [authState, setAuthState] = useState<AuthSessionState>({
+    kind: "loading",
+  });
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     let client: CryptoWorkerClient | null = null;
 
-    if (!workerClientFactory && typeof Worker === "undefined") {
-      setWorkerState({ kind: "error", message: "Worker API unavailable" });
-      return undefined;
-    }
+    const initialize = async () => {
+      if (!workerClientFactory && typeof Worker === "undefined") {
+        if (active) {
+          setWorkerState({ kind: "error", message: "Worker API unavailable" });
+        }
+      } else {
+        try {
+          client = workerClientFactory
+            ? workerClientFactory()
+            : createCryptoWorkerClient();
+          workerRef.current = client;
 
-    try {
-      client = workerClientFactory
-        ? workerClientFactory()
-        : createCryptoWorkerClient();
-
-      client
-        .ping()
-        .then((response) => {
+          const response = await client.ping();
           if (active) {
             setWorkerState({ kind: "connected", version: response.version });
           }
-        })
-        .catch((error: unknown) => {
+        } catch (error: unknown) {
           if (active) {
-            const message =
-              error instanceof Error ? error.message : "Worker ping failed";
+            const message = getErrorMessage(error, "Worker init failed");
             setWorkerState({ kind: "error", message });
           }
+        }
+      }
+
+      try {
+        const user = await getMe();
+        if (!active) {
+          return;
+        }
+
+        if (client) {
+          try {
+            const status = await client.getVaultStatus({ userId: user.id });
+            if (!active) {
+              return;
+            }
+            if (status.unlocked && status.deviceId && status.kdf) {
+              setAuthState({
+                kind: "unlocked",
+                user,
+                vault: { deviceId: status.deviceId, kdf: status.kdf },
+              });
+              return;
+            }
+            setAuthState({
+              kind: "locked",
+              user,
+              vault: { initialized: status.initialized, kdf: status.kdf },
+              notice: null,
+            });
+            return;
+          } catch {
+            // Fall through to locked view when vault status lookup fails.
+          }
+        }
+
+        setAuthState({
+          kind: "locked",
+          user,
+          vault: { initialized: false, kdf: null },
+          notice: null,
         });
-    } catch (error: unknown) {
-      const message =
-        error instanceof Error ? error.message : "Worker init failed";
-      setWorkerState({ kind: "error", message });
-    }
+      } catch {
+        if (!active) {
+          return;
+        }
+        // Treat unauthenticated or offline startup checks as signed out so the
+        // sign-in form remains immediately usable.
+        setAuthState({ kind: "signedOut" });
+      }
+    };
+
+    void initialize();
 
     return () => {
       active = false;
+      workerRef.current = null;
       client?.terminate();
     };
   }, [workerClientFactory]);
+
+  async function refreshLockedVaultInfo(user: AuthUser): Promise<LockedVaultInfo> {
+    const client = workerRef.current;
+    if (!client) {
+      return { initialized: false, kdf: null };
+    }
+    try {
+      const status = await client.getVaultStatus({ userId: user.id });
+      return { initialized: status.initialized, kdf: status.kdf };
+    } catch {
+      return { initialized: false, kdf: null };
+    }
+  }
+
+  async function unlockWithPrfOrTransition(
+    user: AuthUser,
+    prfBytes: Uint8Array | null,
+    fallbackNotice: string,
+  ): Promise<void> {
+    const client = workerRef.current;
+
+    if (prfBytes && client) {
+      try {
+        const unlocked = await client.unlockVault({
+          userId: user.id,
+          prfBytes,
+        });
+        setAuthState({
+          kind: "unlocked",
+          user,
+          vault: { deviceId: unlocked.deviceId, kdf: unlocked.kdf },
+        });
+        return;
+      } catch (error: unknown) {
+        const vault = await refreshLockedVaultInfo(user);
+        setAuthError(getErrorMessage(error, "Failed to unlock local vault."));
+        setAuthState({ kind: "locked", user, vault, notice: null });
+        return;
+      }
+    }
+
+    if (prfBytes) {
+      prfBytes.fill(0);
+    }
+
+    const vault = await refreshLockedVaultInfo(user);
+    setAuthState({
+      kind: "locked",
+      user,
+      vault,
+      notice: client ? fallbackNotice : "Crypto worker is unavailable.",
+    });
+  }
+
+  async function handlePasskeyAuth(mode: AuthMode, username: string) {
+    setAuthBusy(true);
+    setAuthError(null);
+    let prfBytes: Uint8Array | null = null;
+
+    try {
+      if (mode === "register") {
+        const challenge = await registerStart(username);
+        const ceremony = await createPasskeyCredential(challenge.publicKey);
+        prfBytes = ceremony.prfBytes;
+        const user = await registerFinish(
+          challenge.challenge_id,
+          ceremony.credential,
+        );
+        const transferredPrf = prfBytes;
+        prfBytes = null;
+        await unlockWithPrfOrTransition(
+          user,
+          transferredPrf,
+          "Passkey registered. Unlock your vault with your passkey or create a Local Vault PIN.",
+        );
+      } else {
+        const challenge = await loginStart(username);
+        const ceremony = await getPasskeyCredential(challenge.publicKey);
+        prfBytes = ceremony.prfBytes;
+        const user = await loginFinish(
+          challenge.challenge_id,
+          ceremony.credential,
+        );
+        const transferredPrf = prfBytes;
+        prfBytes = null;
+        await unlockWithPrfOrTransition(
+          user,
+          transferredPrf,
+          "Your authenticator did not return a PRF key. Use a Local Vault PIN to unlock.",
+        );
+      }
+    } catch (error: unknown) {
+      setAuthError(
+        getErrorMessage(
+          error,
+          mode === "register"
+            ? "Account creation failed."
+            : "Passkey sign-in failed.",
+        ),
+      );
+    } finally {
+      if (prfBytes) {
+        prfBytes.fill(0);
+      }
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleUnlockWithPasskey() {
+    if (authState.kind !== "locked") {
+      return;
+    }
+
+    const { user } = authState;
+    setAuthBusy(true);
+    setAuthError(null);
+    let prfBytes: Uint8Array | null = null;
+
+    try {
+      const challenge = await loginStart(user.username);
+      const ceremony = await getPasskeyCredential(challenge.publicKey);
+      prfBytes = ceremony.prfBytes;
+      const verifiedUser = await loginFinish(
+        challenge.challenge_id,
+        ceremony.credential,
+      );
+      const transferredPrf = prfBytes;
+      prfBytes = null;
+      await unlockWithPrfOrTransition(
+        verifiedUser,
+        transferredPrf,
+        "No PRF output was returned by this passkey. Use a Local Vault PIN instead.",
+      );
+    } catch (error: unknown) {
+      setAuthError(getErrorMessage(error, "Passkey unlock failed."));
+    } finally {
+      if (prfBytes) {
+        prfBytes.fill(0);
+      }
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleUnlockWithPin(pin: string) {
+    if (authState.kind !== "locked") {
+      return;
+    }
+
+    const client = workerRef.current;
+    if (!client) {
+      setAuthError("Crypto worker is unavailable.");
+      return;
+    }
+
+    setAuthBusy(true);
+    setAuthError(null);
+
+    try {
+      const unlocked = await client.unlockVault({
+        userId: authState.user.id,
+        pin,
+      });
+      setAuthState({
+        kind: "unlocked",
+        user: authState.user,
+        vault: { deviceId: unlocked.deviceId, kdf: unlocked.kdf },
+      });
+    } catch (error: unknown) {
+      setAuthError(getErrorMessage(error, "Failed to unlock vault with PIN."));
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleLockVault() {
+    if (authState.kind !== "unlocked") {
+      return;
+    }
+
+    setAuthBusy(true);
+    setAuthError(null);
+
+    try {
+      await workerRef.current?.lockVault();
+      const vault = await refreshLockedVaultInfo(authState.user);
+      setAuthState({
+        kind: "locked",
+        user: authState.user,
+        vault,
+        notice: "Vault locked. Local keys cleared from worker memory.",
+      });
+    } catch (error: unknown) {
+      setAuthError(getErrorMessage(error, "Failed to lock vault."));
+    } finally {
+      setAuthBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    setAuthBusy(true);
+    setAuthError(null);
+
+    try {
+      try {
+        await workerRef.current?.lockVault();
+      } catch {
+        // Proceed with server-side logout even if worker lock fails.
+      }
+      await logout();
+      setAuthState({ kind: "signedOut" });
+    } catch (error: unknown) {
+      setAuthError(getErrorMessage(error, "Failed to log out."));
+    } finally {
+      setAuthBusy(false);
+    }
+  }
 
   async function handleCheckApiHealth() {
     setApiState({ kind: "checking" });
@@ -103,8 +418,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       const payload = (await response.json()) as HealthResponse;
       setApiState({ kind: "ok", payload });
     } catch (error: unknown) {
-      const message =
-        error instanceof Error ? error.message : "Network request failed";
+      const message = getErrorMessage(error, "Network request failed");
       setApiState({ kind: "error", message });
     }
   }
@@ -114,59 +428,99 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       <header className="app-header">
         <h1 className="app-title">PhantomSnap</h1>
         <p className="app-subtitle">
-          Zero-knowledge security perimeter status
+          Zero-knowledge, passkey-authenticated ephemeral messaging
         </p>
       </header>
 
-      <section className="status-list" aria-label="Security perimeter status">
-        <div className="status-row">
-          <span className="status-label">Cross-Origin Isolation</span>
-          <span
-            className={
-              isCrossOriginIsolated ? "badge badge-ok" : "badge badge-warn"
-            }
-          >
-            {isCrossOriginIsolated ? "Isolated" : "Not isolated"}
-          </span>
-        </div>
+      {authState.kind === "loading" && (
+        <section className="panel" aria-label="Restoring session">
+          <p className="panel-subtitle">Checking session…</p>
+        </section>
+      )}
 
-        <div className="status-row">
-          <span className="status-label">Crypto Worker</span>
-          {workerState.kind === "checking" && (
-            <span className="badge badge-neutral">Pinging…</span>
-          )}
-          {workerState.kind === "connected" && (
-            <span className="badge badge-ok">
-              Ready ({workerState.version})
+      {authState.kind === "signedOut" && (
+        <SignedOutPanel
+          busy={authBusy}
+          error={authError}
+          onSubmitPasskey={handlePasskeyAuth}
+        />
+      )}
+
+      {authState.kind === "locked" && (
+        <VaultLockedPanel
+          user={authState.user}
+          vaultInfo={authState.vault}
+          busy={authBusy}
+          error={authError}
+          notice={authState.notice}
+          onUnlockWithPasskey={handleUnlockWithPasskey}
+          onUnlockWithPin={handleUnlockWithPin}
+          onLogout={handleLogout}
+        />
+      )}
+
+      {authState.kind === "unlocked" && (
+        <VaultUnlockedPanel
+          user={authState.user}
+          vault={authState.vault}
+          busy={authBusy}
+          error={authError}
+          onLockVault={handleLockVault}
+          onLogout={handleLogout}
+        />
+      )}
+
+      <footer className="perimeter-bar" aria-label="Security perimeter status">
+        <div className="perimeter-items">
+          <div className="perimeter-item">
+            <span className="status-label">Cross-Origin Isolation</span>
+            <span
+              className={
+                isCrossOriginIsolated ? "badge badge-ok" : "badge badge-warn"
+              }
+            >
+              {isCrossOriginIsolated ? "Isolated" : "Not isolated"}
             </span>
+          </div>
+
+          <div className="perimeter-item">
+            <span className="status-label">Crypto Worker</span>
+            {workerState.kind === "checking" && (
+              <span className="badge badge-neutral">Pinging…</span>
+            )}
+            {workerState.kind === "connected" && (
+              <span className="badge badge-ok">
+                Ready ({workerState.version})
+              </span>
+            )}
+            {workerState.kind === "error" && (
+              <span className="badge badge-error">{workerState.message}</span>
+            )}
+          </div>
+        </div>
+
+        <div className="perimeter-actions" aria-label="API health check">
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => void handleCheckApiHealth()}
+            disabled={apiState.kind === "checking"}
+          >
+            {apiState.kind === "checking" ? "Checking…" : "Check API Health"}
+          </button>
+
+          {apiState.kind === "ok" && (
+            <p className="api-status api-status-ok" role="status">
+              API {apiState.payload.status} ({apiState.payload.service})
+            </p>
           )}
-          {workerState.kind === "error" && (
-            <span className="badge badge-error">{workerState.message}</span>
+          {apiState.kind === "error" && (
+            <p className="api-status api-status-error" role="alert">
+              API check failed: {apiState.message}
+            </p>
           )}
         </div>
-      </section>
-
-      <section className="actions" aria-label="API health check">
-        <button
-          type="button"
-          className="primary-button"
-          onClick={() => void handleCheckApiHealth()}
-          disabled={apiState.kind === "checking"}
-        >
-          {apiState.kind === "checking" ? "Checking…" : "Check API Health"}
-        </button>
-
-        {apiState.kind === "ok" && (
-          <p className="api-status api-status-ok" role="status">
-            API {apiState.payload.status} ({apiState.payload.service})
-          </p>
-        )}
-        {apiState.kind === "error" && (
-          <p className="api-status api-status-error" role="alert">
-            API check failed: {apiState.message}
-          </p>
-        )}
-      </section>
+      </footer>
     </main>
   );
 }

@@ -26,10 +26,13 @@ body {
   border-radius: 16px;
   padding: 28px;
   box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
 }
 
 .app-header {
-  margin-bottom: 24px;
+  margin: 0;
 }
 
 .app-title {
@@ -45,34 +48,291 @@ body {
   color: #9ba7b8;
 }
 
-.status-list {
-  display: grid;
-  gap: 12px;
-  margin-bottom: 24px;
+.panel {
+  background-color: #0e131b;
+  border: 1px solid #222b3b;
+  border-radius: 12px;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
 
-.status-row {
+.panel-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.panel-title {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.panel-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: #9ba7b8;
+}
+
+.panel-notice {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #fde68a;
+  background-color: rgba(234, 179, 8, 0.12);
+  border: 1px solid rgba(234, 179, 8, 0.3);
+}
+
+.handle {
+  color: #e6edf3;
+  font-weight: 600;
+}
+
+.tab-group {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  background-color: #131822;
+  border: 1px solid #263042;
+  border-radius: 10px;
+}
+
+.tab-button {
+  appearance: none;
+  border: none;
+  border-radius: 7px;
+  padding: 9px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  background-color: transparent;
+  color: #9ba7b8;
+  cursor: pointer;
+}
+
+.tab-button:hover:not(:disabled) {
+  color: #e6edf3;
+}
+
+.tab-button-active {
+  background-color: #263042;
+  color: #ffffff;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pin-form {
+  padding-top: 12px;
+  border-top: 1px solid #222b3b;
+}
+
+.field-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #c9d4e3;
+}
+
+.text-input {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid #303b52;
+  background-color: #131822;
+  color: #e6edf3;
+  padding: 11px 13px;
+  font-size: 14px;
+}
+
+.text-input:focus-visible {
+  outline: 2px solid #3b82f6;
+  outline-offset: 1px;
+  border-color: #3b82f6;
+}
+
+.field-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #8b98aa;
+}
+
+.field-hint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #c9d4e3;
+}
+
+.form-error {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #fca5a5;
+  background-color: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+}
+
+.meta-list {
+  margin: 0;
+  display: grid;
+  gap: 10px;
+}
+
+.meta-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 14px;
+  padding: 10px 12px;
+  background-color: #131822;
+  border: 1px solid #222b3b;
+  border-radius: 8px;
+}
+
+.meta-label {
+  font-size: 13px;
+  color: #9ba7b8;
+}
+
+.meta-value {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #e6edf3;
+  text-align: right;
+  word-break: break-all;
+}
+
+.mono-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.stack-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.button-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.panel-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 8px;
+  border-top: 1px solid #222b3b;
+}
+
+.primary-button,
+.secondary-button,
+.danger-button,
+.ghost-button {
+  appearance: none;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.primary-button {
+  border: none;
+  padding: 12px 16px;
+  background-color: #3b82f6;
+  color: #ffffff;
+}
+
+.primary-button:hover:not(:disabled) {
+  background-color: #2563eb;
+}
+
+.secondary-button {
+  border: 1px solid #303b52;
+  padding: 11px 14px;
+  background-color: #161d2a;
+  color: #e6edf3;
+}
+
+.secondary-button:hover:not(:disabled) {
+  background-color: #1f2839;
+}
+
+.danger-button {
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  padding: 11px 14px;
+  background-color: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+}
+
+.danger-button:hover:not(:disabled) {
+  background-color: rgba(239, 68, 68, 0.24);
+}
+
+.ghost-button {
+  border: 1px solid #263042;
+  padding: 7px 12px;
+  font-size: 12px;
+  background-color: transparent;
+  color: #cbd5e1;
+}
+
+.ghost-button:hover:not(:disabled) {
+  background-color: #1a2230;
+  color: #ffffff;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.perimeter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid #222b3b;
+}
+
+.perimeter-items {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.perimeter-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
   background-color: #0e131b;
   border: 1px solid #222b3b;
-  border-radius: 10px;
+  border-radius: 8px;
 }
 
 .status-label {
-  font-size: 14px;
-  color: #c9d4e3;
+  font-size: 12px;
+  color: #9ba7b8;
 }
 
 .badge {
   display: inline-flex;
   align-items: center;
-  padding: 4px 10px;
+  padding: 3px 8px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -101,36 +361,16 @@ body {
   border: 1px solid rgba(148, 163, 184, 0.3);
 }
 
-.actions {
+.perimeter-actions {
   display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.primary-button {
-  appearance: none;
-  border: none;
-  border-radius: 10px;
-  padding: 12px 16px;
-  font-size: 14px;
-  font-weight: 600;
-  background-color: #3b82f6;
-  color: #ffffff;
-  cursor: pointer;
-}
-
-.primary-button:hover:not(:disabled) {
-  background-color: #2563eb;
-}
-
-.primary-button:disabled {
-  opacity: 0.65;
-  cursor: wait;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
 }
 
 .api-status {
   margin: 0;
-  font-size: 13px;
+  font-size: 12px;
   color: #9ba7b8;
 }
 
@@ -140,4 +380,11 @@ body {
 
 .api-status-error {
   color: #f87171;
+}
+
+@media (max-width: 520px) {
+  .perimeter-items,
+  .button-row {
+    grid-template-columns: 1fr;
+  }
 }

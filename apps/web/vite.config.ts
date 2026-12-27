@@ -6,10 +6,23 @@ const crossOriginIsolationHeaders = {
   "Cross-Origin-Embedder-Policy": "require-corp",
 };
 
+const devApiOrigin =
+  (
+    globalThis as {
+      process?: { env?: Record<string, string | undefined> };
+    }
+  ).process?.env?.VITE_DEV_API_ORIGIN || "http://localhost:8080";
+
 export default defineConfig({
   plugins: [react()],
   server: {
     headers: crossOriginIsolationHeaders,
+    proxy: {
+      "/api": {
+        target: devApiOrigin,
+        changeOrigin: true,
+      },
+    },
   },
   preview: {
     headers: crossOriginIsolationHeaders,
