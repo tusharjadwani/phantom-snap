@@ -243,7 +243,7 @@ async fn register_start(
     }
 
     let exists: bool =
-        match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username = $1)")
+        match sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE username = $1::CITEXT)")
             .bind(&payload.username)
             .fetch_one(pool)
             .await
@@ -430,18 +430,19 @@ async fn login_start(
         return json_error(StatusCode::UNAUTHORIZED, "authentication failed");
     }
 
-    let user_row: Option<(Uuid, String, String)> =
-        match sqlx::query_as("SELECT id, username::TEXT, tier FROM users WHERE username = $1")
-            .bind(&payload.username)
-            .fetch_optional(pool)
-            .await
-        {
-            Ok(row) => row,
-            Err(_) => {
-                error!("user lookup failed during login");
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-            }
-        };
+    let user_row: Option<(Uuid, String, String)> = match sqlx::query_as(
+        "SELECT id, username::TEXT, tier FROM users WHERE username = $1::CITEXT",
+    )
+    .bind(&payload.username)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(row) => row,
+        Err(_) => {
+            error!("user lookup failed during login");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
 
     let Some((user_id, username, tier)) = user_row else {
         return json_error(StatusCode::UNAUTHORIZED, "authentication failed");
