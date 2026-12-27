@@ -434,6 +434,14 @@ async fn register_start_validates_checks_citext_conflict_and_includes_prf() {
         json.pointer("/publicKey/extensions/prf"),
         Some(&serde_json::json!({}))
     );
+    assert_eq!(
+        json.pointer("/publicKey/authenticatorSelection/residentKey"),
+        Some(&serde_json::json!("required"))
+    );
+    assert_eq!(
+        json.pointer("/publicKey/authenticatorSelection/requireResidentKey"),
+        Some(&serde_json::json!(true))
+    );
 
     // Unknown user login/start returns 401.
     let unknown_login = app

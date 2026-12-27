@@ -9,8 +9,12 @@ import {
   type UnlockedVaultInfo,
 } from "./features/auth/AuthPanel";
 import {
+  abortPendingWebAuthn,
   createPasskeyCredential,
   getPasskeyCredential,
+  INITIAL_WEBAUTHN_DIAGNOSTICS,
+  WebAuthnCeremonyError,
+  type WebAuthnDiagnostics,
 } from "./features/auth/webauthn";
 import {
   ApiError,
@@ -77,7 +81,50 @@ function getErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim().length > 0) {
     return error.message;
   }
+  if (typeof error === "string" && error.trim().length > 0) {
+    return error.trim();
+  }
   return fallback;
+}
+
+function getAllowCredentialsCount(publicKey: Record<string, unknown>): number {
+  const allow = publicKey.allowCredentials;
+  return Array.isArray(allow) ? allow.length : 0;
+}
+
+function toErrorDiagnostics(
+  previous: WebAuthnDiagnostics,
+  error: unknown,
+  fallback: string,
+): WebAuthnDiagnostics {
+  if (error instanceof WebAuthnCeremonyError) {
+    return {
+      ...previous,
+      step: "error",
+      prfRequested: error.prfRequested,
+      prfRetriedWithoutExt: error.prfRetriedWithoutExt,
+      errorName: error.errorName,
+      errorMessage: error.message,
+    };
+  }
+  if (error instanceof ApiError) {
+    return {
+      ...previous,
+      step: "error",
+      httpStatus: error.status,
+      errorName: "ApiError",
+      errorMessage: error.message,
+    };
+  }
+  const message = getErrorMessage(error, fallback);
+  const name =
+    error instanceof Error && error.name ? error.name : "UnknownError";
+  return {
+    ...previous,
+    step: "error",
+    errorName: name,
+    errorMessage: message,
+  };
 }
 
 export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
@@ -94,6 +141,9 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
   const [authBusy, setAuthBusy] = useState(false);
   const [authBusyStep, setAuthBusyStep] = useState<AuthBusyStep | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<WebAuthnDiagnostics>(
+    INITIAL_WEBAUTHN_DIAGNOSTICS,
+  );
 
   useEffect(() => {
     let active = true;
@@ -175,6 +225,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
 
     return () => {
       active = false;
+      abortPendingWebAuthn();
       workerRef.current = null;
       client?.terminate();
     };
@@ -197,15 +248,18 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
     user: AuthUser,
     prfBytes: Uint8Array | null,
     fallbackNotice: string,
+    latestDiagnostics: WebAuthnDiagnostics,
   ): Promise<void> {
     const client = workerRef.current;
 
     if (prfBytes && client) {
+      setDiagnostics({ ...latestDiagnostics, step: "vault_unlock" });
       try {
         const unlocked = await client.unlockVault({
           userId: user.id,
           prfBytes,
         });
+        setDiagnostics({ ...latestDiagnostics, step: "done" });
         setAuthState({
           kind: "unlocked",
           user,
@@ -214,7 +268,15 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         return;
       } catch (error: unknown) {
         const vault = await refreshLockedVaultInfo(user);
-        setAuthError(getErrorMessage(error, "Failed to unlock local vault."));
+        const message = getErrorMessage(error, "Failed to unlock local vault.");
+        setDiagnostics(
+          toErrorDiagnostics(
+            { ...latestDiagnostics, step: "vault_unlock" },
+            error,
+            message,
+          ),
+        );
+        setAuthError(message);
         setAuthState({ kind: "locked", user, vault, notice: null });
         return;
       }
@@ -225,6 +287,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
     }
 
     const vault = await refreshLockedVaultInfo(user);
+    setDiagnostics({ ...latestDiagnostics, step: "done" });
     setAuthState({
       kind: "locked",
       user,
@@ -238,15 +301,40 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
     setAuthBusy(true);
     setAuthBusyStep("contacting");
     setAuthError(null);
+
+    let currentDiagnostics: WebAuthnDiagnostics = {
+      ...INITIAL_WEBAUTHN_DIAGNOSTICS,
+      step: "api_start",
+    };
+    setDiagnostics(currentDiagnostics);
+
     let prfBytes: Uint8Array | null = null;
 
     try {
       if (mode === "register") {
         const challenge = await registerStart(trimmedUsername);
+        currentDiagnostics = {
+          ...currentDiagnostics,
+          step: "browser_ceremony",
+          allowCredentialsCount: null,
+        };
+        setDiagnostics(currentDiagnostics);
         setAuthBusyStep("waiting-passkey");
+
         const ceremony = await createPasskeyCredential(challenge.publicKey);
         prfBytes = ceremony.prfBytes;
+        currentDiagnostics = {
+          ...currentDiagnostics,
+          step: "api_finish",
+          prfRequested: ceremony.prfRequested,
+          prfEnabled: ceremony.prfEnabled,
+          prfOutputReceived: ceremony.prfBytes !== null,
+          prfRetriedWithoutExt: ceremony.prfRetriedWithoutExt,
+          returnedExtensionKeys: ceremony.returnedExtensionKeys,
+        };
+        setDiagnostics(currentDiagnostics);
         setAuthBusyStep("verifying");
+
         const user = await registerFinish(
           challenge.challenge_id,
           ceremony.credential,
@@ -257,13 +345,32 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           user,
           transferredPrf,
           "Passkey registered. Unlock your vault with your passkey or create a Local Vault PIN.",
+          currentDiagnostics,
         );
       } else {
         const challenge = await loginStart(trimmedUsername);
+        currentDiagnostics = {
+          ...currentDiagnostics,
+          step: "browser_ceremony",
+          allowCredentialsCount: getAllowCredentialsCount(challenge.publicKey),
+        };
+        setDiagnostics(currentDiagnostics);
         setAuthBusyStep("waiting-passkey");
+
         const ceremony = await getPasskeyCredential(challenge.publicKey);
         prfBytes = ceremony.prfBytes;
+        currentDiagnostics = {
+          ...currentDiagnostics,
+          step: "api_finish",
+          prfRequested: ceremony.prfRequested,
+          prfEnabled: ceremony.prfEnabled,
+          prfOutputReceived: ceremony.prfBytes !== null,
+          prfRetriedWithoutExt: ceremony.prfRetriedWithoutExt,
+          returnedExtensionKeys: ceremony.returnedExtensionKeys,
+        };
+        setDiagnostics(currentDiagnostics);
         setAuthBusyStep("verifying");
+
         const user = await loginFinish(
           challenge.challenge_id,
           ceremony.credential,
@@ -274,17 +381,16 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           user,
           transferredPrf,
           "Your authenticator did not return a PRF key. Use a Local Vault PIN to unlock.",
+          currentDiagnostics,
         );
       }
     } catch (error: unknown) {
-      setAuthError(
-        getErrorMessage(
-          error,
-          mode === "register"
-            ? "Account creation failed."
-            : "Passkey sign-in failed.",
-        ),
-      );
+      const fallback =
+        mode === "register"
+          ? "Account creation failed."
+          : "Passkey sign-in failed.";
+      setDiagnostics(toErrorDiagnostics(currentDiagnostics, error, fallback));
+      setAuthError(getErrorMessage(error, fallback));
     } finally {
       if (prfBytes) {
         prfBytes.fill(0);
@@ -301,13 +407,41 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
 
     const { user } = authState;
     setAuthBusy(true);
+    setAuthBusyStep("contacting");
     setAuthError(null);
+
+    let currentDiagnostics: WebAuthnDiagnostics = {
+      ...INITIAL_WEBAUTHN_DIAGNOSTICS,
+      step: "api_start",
+    };
+    setDiagnostics(currentDiagnostics);
+
     let prfBytes: Uint8Array | null = null;
 
     try {
       const challenge = await loginStart(user.username);
+      currentDiagnostics = {
+        ...currentDiagnostics,
+        step: "browser_ceremony",
+        allowCredentialsCount: getAllowCredentialsCount(challenge.publicKey),
+      };
+      setDiagnostics(currentDiagnostics);
+      setAuthBusyStep("waiting-passkey");
+
       const ceremony = await getPasskeyCredential(challenge.publicKey);
       prfBytes = ceremony.prfBytes;
+      currentDiagnostics = {
+        ...currentDiagnostics,
+        step: "api_finish",
+        prfRequested: ceremony.prfRequested,
+        prfEnabled: ceremony.prfEnabled,
+        prfOutputReceived: ceremony.prfBytes !== null,
+        prfRetriedWithoutExt: ceremony.prfRetriedWithoutExt,
+        returnedExtensionKeys: ceremony.returnedExtensionKeys,
+      };
+      setDiagnostics(currentDiagnostics);
+      setAuthBusyStep("verifying");
+
       const verifiedUser = await loginFinish(
         challenge.challenge_id,
         ceremony.credential,
@@ -318,14 +452,18 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         verifiedUser,
         transferredPrf,
         "No PRF output was returned by this passkey. Use a Local Vault PIN instead.",
+        currentDiagnostics,
       );
     } catch (error: unknown) {
-      setAuthError(getErrorMessage(error, "Passkey unlock failed."));
+      const fallback = "Passkey unlock failed.";
+      setDiagnostics(toErrorDiagnostics(currentDiagnostics, error, fallback));
+      setAuthError(getErrorMessage(error, fallback));
     } finally {
       if (prfBytes) {
         prfBytes.fill(0);
       }
       setAuthBusy(false);
+      setAuthBusyStep(null);
     }
   }
 
@@ -341,6 +479,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
     }
 
     setAuthBusy(true);
+    setAuthBusyStep("unlocking");
     setAuthError(null);
 
     try {
@@ -357,6 +496,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       setAuthError(getErrorMessage(error, "Failed to unlock vault with PIN."));
     } finally {
       setAuthBusy(false);
+      setAuthBusyStep(null);
     }
   }
 
@@ -366,6 +506,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
     }
 
     setAuthBusy(true);
+    setAuthBusyStep("locking");
     setAuthError(null);
 
     try {
@@ -381,12 +522,15 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       setAuthError(getErrorMessage(error, "Failed to lock vault."));
     } finally {
       setAuthBusy(false);
+      setAuthBusyStep(null);
     }
   }
 
   async function handleLogout() {
     setAuthBusy(true);
+    setAuthBusyStep("logging-out");
     setAuthError(null);
+    abortPendingWebAuthn();
 
     try {
       try {
@@ -400,6 +544,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       setAuthError(getErrorMessage(error, "Failed to log out."));
     } finally {
       setAuthBusy(false);
+      setAuthBusyStep(null);
     }
   }
 
@@ -452,7 +597,11 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           busy={authBusy}
           busyStep={authBusyStep}
           error={authError}
-          onModeChange={() => setAuthError(null)}
+          diagnostics={diagnostics}
+          onModeChange={() => {
+            abortPendingWebAuthn();
+            setAuthError(null);
+          }}
           onSubmitPasskey={handlePasskeyAuth}
         />
       )}
@@ -462,8 +611,10 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           user={authState.user}
           vaultInfo={authState.vault}
           busy={authBusy}
+          busyStep={authBusyStep}
           error={authError}
           notice={authState.notice}
+          diagnostics={diagnostics}
           onUnlockWithPasskey={handleUnlockWithPasskey}
           onUnlockWithPin={handleUnlockWithPin}
           onLogout={handleLogout}

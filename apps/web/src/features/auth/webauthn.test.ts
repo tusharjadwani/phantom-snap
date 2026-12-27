@@ -183,11 +183,81 @@ describe("webauthn helpers", () => {
 
     expect(getMock).toHaveBeenCalledTimes(2);
     expect(getMock.mock.calls[0][0].publicKey.extensions).toBeDefined();
+    expect(getMock.mock.calls[0][0].signal).toBeInstanceOf(AbortSignal);
     expect(getMock.mock.calls[1][0].publicKey.extensions).toBeUndefined();
+    expect(getMock.mock.calls[1][0].signal).toBeInstanceOf(AbortSignal);
     expect(result.prfBytes).toBeNull();
     expect(result.prfEnabled).toBe(false);
+    expect(result.prfRequested).toBe(true);
+    expect(result.prfRetriedWithoutExt).toBe(true);
+    expect(result.returnedExtensionKeys).toEqual([]);
     expect(result.credential.extensions).toEqual({});
     expect(JSON.stringify(result.credential).toLowerCase()).not.toContain("prf");
+  });
+
+  it("retries get() without extensions on InvalidStateError and handles non-Error string rejections", async () => {
+    const getMock = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new DOMException("Authenticator invalid state", "InvalidStateError"),
+      )
+      .mockRejectedValueOnce("android credential manager rejected");
+
+    Object.defineProperty(navigator, "credentials", {
+      value: { get: getMock },
+      configurable: true,
+    });
+
+    await expect(
+      getPasskeyCredential({
+        challenge: base64UrlEncode(new Uint8Array([5, 6, 7, 8])),
+        extensions: {
+          prf: {
+            eval: {
+              first: base64UrlEncode(new TextEncoder().encode("phantom-snap-vault-v1")),
+            },
+          },
+        },
+      }),
+    ).rejects.toMatchObject({
+      errorName: "UnknownError",
+      message: "android credential manager rejected",
+      prfRequested: true,
+      prfRetriedWithoutExt: true,
+    });
+    expect(getMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("clamps oversized server timeout to 60s and aborts the AbortSignal on timeout", async () => {
+    vi.useFakeTimers();
+    let capturedSignal: AbortSignal | undefined;
+
+    const getMock = vi.fn().mockImplementation(
+      (options: { publicKey: PublicKeyCredentialRequestOptions; signal?: AbortSignal }) => {
+        capturedSignal = options.signal;
+        expect(options.publicKey.timeout).toBe(60_000);
+        return new Promise(() => {});
+      },
+    );
+
+    Object.defineProperty(navigator, "credentials", {
+      value: { get: getMock },
+      configurable: true,
+    });
+
+    const promise = getPasskeyCredential({
+      challenge: base64UrlEncode(new Uint8Array([5, 6, 7, 8])),
+      timeout: 300_000,
+    });
+
+    const rejectionExpectation = expect(promise).rejects.toMatchObject({
+      errorName: "TimeoutError",
+    });
+    await vi.advanceTimersByTimeAsync(63_500);
+    await rejectionExpectation;
+    expect(capturedSignal).toBeInstanceOf(AbortSignal);
+    expect(capturedSignal!.aborted).toBe(true);
+    vi.useRealTimers();
   });
 
   it("surfaces DOMException name and message on non-retryable get() errors", async () => {

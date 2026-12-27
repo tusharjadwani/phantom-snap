@@ -382,6 +382,52 @@ button:disabled {
   color: #f87171;
 }
 
+.diagnostics-box {
+  border: 1px solid #222b3b;
+  border-radius: 8px;
+  background-color: #0b0f17;
+  padding: 8px 10px;
+}
+
+.diagnostics-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: #9ba7b8;
+  user-select: none;
+}
+
+.diagnostics-summary:hover {
+  color: #e6edf3;
+}
+
+.diagnostics-grid {
+  margin: 10px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid #1d2636;
+  display: grid;
+  gap: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+.diagnostics-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.diagnostics-row dt {
+  color: #8b98aa;
+}
+
+.diagnostics-row dd {
+  margin: 0;
+  color: #d6e0ec;
+  text-align: right;
+  word-break: break-word;
+}
+
 @media (max-width: 520px) {
   .perimeter-items,
   .button-row {

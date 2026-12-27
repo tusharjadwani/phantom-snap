@@ -138,6 +138,18 @@ describe("App", () => {
       "NotAllowedError: Passkey prompt was dismissed.",
     );
 
+    // Open collapsible WebAuthn Diagnostics box and verify non-secret metadata only.
+    fireEvent.click(screen.getByText("WebAuthn Diagnostics"));
+    const diagnosticsEl = screen.getByText("WebAuthn Diagnostics").closest("details");
+    expect(diagnosticsEl).not.toBeNull();
+    expect(diagnosticsEl!.textContent).toContain("error");
+    expect(diagnosticsEl!.textContent).toContain("allowCredentialsCount1");
+    expect(diagnosticsEl!.textContent).toContain("prfRequestedtrue");
+    expect(diagnosticsEl!.textContent).toContain("prfOutputReceivedfalse");
+    expect(diagnosticsEl!.textContent).toContain("NotAllowedError");
+    expect(diagnosticsEl!.textContent).not.toContain("chal-1");
+    expect(diagnosticsEl!.textContent).not.toContain("AQIDBA");
+
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/v1/auth/login/start", {
       method: "POST",
       credentials: "include",
@@ -154,6 +166,24 @@ describe("App", () => {
     expect(
       screen.getByRole("button", { name: "Create Account with Passkey" }),
     ).toBeDefined();
+  });
+
+  it("shows explicit validation alert instead of silent browser validation when username is invalid", async () => {
+    Object.defineProperty(window, "crossOriginIsolated", {
+      value: true,
+      configurable: true,
+    });
+    vi.stubGlobal("fetch", mockUnauthenticatedFetch());
+    const mockClient = createMockWorkerClient();
+
+    render(<App workerClientFactory={() => mockClient} />);
+
+    const usernameInput = await screen.findByLabelText("Username");
+    fireEvent.change(usernameInput, { target: { value: "ab" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign In with Passkey" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Username must be 3–32 characters");
   });
 
   it("warns when window.crossOriginIsolated is false", async () => {
