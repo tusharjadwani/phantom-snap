@@ -1,18 +1,22 @@
+use crate::auth::linking::{link_approve, link_inspect, link_poll, link_start};
 use crate::auth::session::{
     build_clear_session_cookie, build_session_cookie, create_session, delete_session_by_token,
     extract_session_token, generate_session_token, AuthenticatedUser,
 };
 use crate::AppState;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use shared_proto::{AuthUserResponse, LoginStartRequest, RegisterStartRequest};
+use shared_proto::{
+    AddPasskeyStartRequest, AuthUserResponse, LoginStartRequest, PasskeySummary,
+    RegisterStartRequest,
+};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -20,7 +24,7 @@ use std::time::{Duration, Instant};
 use tracing::error;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
+    CredentialID, Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
     RegisterPublicKeyCredential,
 };
 
@@ -30,11 +34,20 @@ const MAX_PENDING_CHALLENGES: usize = 10_000;
 const PRF_EXTENSION_SALT: &[u8] = b"phantom-snap-vault-v1";
 const MIN_USERNAME_LEN: usize = 3;
 const MAX_USERNAME_LEN: usize = 32;
+const MAX_PASSKEY_LABEL_LEN: usize = 48;
+const DEFAULT_PASSKEY_LABEL: &str = "Passkey";
 
 struct PendingRegistration {
     created_at: Instant,
     user_id: Uuid,
     username: String,
+    state: PasskeyRegistration,
+}
+
+struct PendingPasskeyAdd {
+    created_at: Instant,
+    user_id: Uuid,
+    label: String,
     state: PasskeyRegistration,
 }
 
@@ -50,6 +63,7 @@ struct PendingAuthentication {
 #[derive(Clone, Default)]
 pub struct ChallengeStore {
     registrations: Arc<Mutex<HashMap<String, PendingRegistration>>>,
+    passkey_adds: Arc<Mutex<HashMap<String, PendingPasskeyAdd>>>,
     authentications: Arc<Mutex<HashMap<String, PendingAuthentication>>>,
 }
 
@@ -87,6 +101,43 @@ impl ChallengeStore {
 
     fn take_registration(&self, challenge_id: &str) -> Option<PendingRegistration> {
         let mut map = self.registrations.lock().ok()?;
+        prune_expired(&mut map, |entry| entry.created_at);
+        let entry = map.remove(challenge_id)?;
+        if entry.created_at.elapsed() >= CHALLENGE_TTL {
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn insert_passkey_add(
+        &self,
+        user_id: Uuid,
+        label: String,
+        state: PasskeyRegistration,
+    ) -> Result<String, StatusCode> {
+        let challenge_id = generate_session_token();
+        let mut map = self
+            .passkey_adds
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        prune_expired(&mut map, |entry| entry.created_at);
+        if map.len() >= MAX_PENDING_CHALLENGES {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        map.insert(
+            challenge_id.clone(),
+            PendingPasskeyAdd {
+                created_at: Instant::now(),
+                user_id,
+                label,
+                state,
+            },
+        );
+        Ok(challenge_id)
+    }
+
+    fn take_passkey_add(&self, challenge_id: &str) -> Option<PendingPasskeyAdd> {
+        let mut map = self.passkey_adds.lock().ok()?;
         prune_expired(&mut map, |entry| entry.created_at);
         let entry = map.remove(challenge_id)?;
         if entry.created_at.elapsed() >= CHALLENGE_TTL {
@@ -277,6 +328,14 @@ pub fn auth_router() -> Router<AppState> {
         .route("/login/finish", post(login_finish))
         .route("/logout", post(logout))
         .route("/me", get(me))
+        .route("/link/start", post(link_start))
+        .route("/link/inspect", post(link_inspect))
+        .route("/link/approve", post(link_approve))
+        .route("/link/poll", post(link_poll))
+        .route("/passkeys", get(list_passkeys))
+        .route("/passkeys/add/start", post(add_passkey_start))
+        .route("/passkeys/add/finish", post(add_passkey_finish))
+        .route("/passkeys/{credential_id}", delete(delete_passkey))
 }
 
 fn require_auth_deps(state: &AppState) -> Result<(&PgPool, &crate::auth::AuthConfig), Response> {
@@ -745,6 +804,271 @@ async fn me(user: AuthenticatedUser) -> Json<AuthUserResponse> {
         username: user.username,
         tier: user.tier,
     })
+}
+
+fn validate_passkey_label(label: Option<&str>) -> Result<String, &'static str> {
+    let Some(raw) = label else {
+        return Ok(DEFAULT_PASSKEY_LABEL.to_string());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_PASSKEY_LABEL.to_string());
+    }
+    if trimmed.len() > MAX_PASSKEY_LABEL_LEN {
+        return Err("passkey label must be 48 characters or fewer");
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        return Err("passkey label must contain only printable ASCII characters");
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn list_passkeys(user: AuthenticatedUser, State(state): State<AppState>) -> Response {
+    let Some(pool) = state.db.as_ref() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    };
+
+    let rows: Vec<(Vec<u8>, String, String)> = match sqlx::query_as(
+        "SELECT credential_id, label, to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') \
+         FROM passkey_credentials \
+         WHERE user_id = $1 \
+         ORDER BY created_at ASC",
+    )
+    .bind(user.user_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            error!("failed to list passkeys for user");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+
+    let summaries: Vec<PasskeySummary> = rows
+        .into_iter()
+        .map(|(cred_id, label, created_at)| PasskeySummary {
+            credential_id: URL_SAFE_NO_PAD.encode(cred_id),
+            label,
+            created_at,
+        })
+        .collect();
+
+    (StatusCode::OK, Json(summaries)).into_response()
+}
+
+async fn add_passkey_start(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Json(payload): Json<AddPasskeyStartRequest>,
+) -> Response {
+    let (pool, auth) = match require_auth_deps(&state) {
+        Ok(deps) => deps,
+        Err(resp) => return resp,
+    };
+
+    let label = match validate_passkey_label(payload.label.as_deref()) {
+        Ok(label) => label,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let existing_ids: Vec<Vec<u8>> = match sqlx::query_scalar(
+        "SELECT credential_id FROM passkey_credentials WHERE user_id = $1",
+    )
+    .bind(user.user_id)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            error!("failed to load existing passkeys for add/start");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+
+    let exclude_credentials: Option<Vec<CredentialID>> = if existing_ids.is_empty() {
+        None
+    } else {
+        Some(existing_ids.into_iter().map(CredentialID::from).collect())
+    };
+
+    let (ccr, reg_state) = match auth.webauthn.start_passkey_registration(
+        user.user_id,
+        &user.username,
+        &user.username,
+        exclude_credentials,
+    ) {
+        Ok(pair) => pair,
+        Err(_) => {
+            error!("failed to start additional passkey registration");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+
+    let mut challenge_json = match serde_json::to_value(&ccr) {
+        Ok(value) => value,
+        Err(_) => {
+            error!("failed to serialize add passkey challenge");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+
+    if let Err(status) = inject_prf_registration_extension(&mut challenge_json) {
+        return json_error(status, "internal error");
+    }
+
+    if let Err(status) = enforce_discoverable_passkey_selection(&mut challenge_json) {
+        return json_error(status, "internal error");
+    }
+
+    let challenge_id = match state
+        .challenges
+        .insert_passkey_add(user.user_id, label, reg_state)
+    {
+        Ok(id) => id,
+        Err(StatusCode::TOO_MANY_REQUESTS) => {
+            return json_error(StatusCode::TOO_MANY_REQUESTS, "too many pending requests");
+        }
+        Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error"),
+    };
+
+    if let Some(obj) = challenge_json.as_object_mut() {
+        obj.insert("challenge_id".to_string(), Value::String(challenge_id));
+    } else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    }
+
+    (StatusCode::OK, Json(challenge_json)).into_response()
+}
+
+async fn add_passkey_finish(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Json(payload): Json<RegisterFinishRequest>,
+) -> Response {
+    let (pool, auth) = match require_auth_deps(&state) {
+        Ok(deps) => deps,
+        Err(resp) => return resp,
+    };
+
+    let pending = match state.challenges.take_passkey_add(&payload.challenge_id) {
+        Some(pending) => pending,
+        None => return json_error(StatusCode::BAD_REQUEST, "invalid or expired challenge"),
+    };
+
+    if pending.user_id != user.user_id {
+        return json_error(StatusCode::BAD_REQUEST, "invalid or expired challenge");
+    }
+
+    let passkey = match auth
+        .webauthn
+        .finish_passkey_registration(&payload.credential, &pending.state)
+    {
+        Ok(passkey) => passkey,
+        Err(_) => return json_error(StatusCode::BAD_REQUEST, "passkey verification failed"),
+    };
+
+    let passkey_json = match serde_json::to_value(&passkey) {
+        Ok(value) => value,
+        Err(_) => {
+            error!("failed to serialize additional verified passkey");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+
+    let credential_id: Vec<u8> = passkey.cred_id().as_ref().to_vec();
+    let created_at: String = match sqlx::query_scalar(
+        "INSERT INTO passkey_credentials (credential_id, user_id, passkey_json, label) \
+         VALUES ($1, $2, $3, $4) \
+         RETURNING to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+    )
+    .bind(&credential_id)
+    .bind(user.user_id)
+    .bind(passkey_json)
+    .bind(&pending.label)
+    .fetch_one(pool)
+    .await
+    {
+        Ok(ts) => ts,
+        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            return json_error(StatusCode::CONFLICT, "credential is already registered");
+        }
+        Err(_) => {
+            error!("failed to insert additional passkey credential");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+
+    let summary = PasskeySummary {
+        credential_id: URL_SAFE_NO_PAD.encode(credential_id),
+        label: pending.label,
+        created_at,
+    };
+
+    (StatusCode::CREATED, Json(summary)).into_response()
+}
+
+async fn delete_passkey(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path(credential_id_b64): Path<String>,
+) -> Response {
+    let Some(pool) = state.db.as_ref() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "database unavailable");
+    };
+
+    let target_id = match URL_SAFE_NO_PAD.decode(credential_id_b64.as_bytes()) {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => return json_error(StatusCode::BAD_REQUEST, "invalid credential id"),
+    };
+
+    let mut tx = match pool.begin().await {
+        Ok(tx) => tx,
+        Err(_) => {
+            error!("failed to begin delete passkey transaction");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+
+    let existing_ids: Vec<Vec<u8>> = match sqlx::query_scalar(
+        "SELECT credential_id FROM passkey_credentials WHERE user_id = $1 FOR UPDATE",
+    )
+    .bind(user.user_id)
+    .fetch_all(&mut *tx)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => {
+            error!("failed to lock passkeys for deletion");
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+        }
+    };
+
+    if !existing_ids.iter().any(|id| id == &target_id) {
+        return json_error(StatusCode::NOT_FOUND, "passkey not found");
+    }
+
+    if existing_ids.len() <= 1 {
+        return json_error(StatusCode::BAD_REQUEST, "cannot remove your last passkey");
+    }
+
+    if sqlx::query("DELETE FROM passkey_credentials WHERE credential_id = $1 AND user_id = $2")
+        .bind(&target_id)
+        .bind(user.user_id)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+    {
+        error!("failed to delete passkey credential");
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    }
+
+    if tx.commit().await.is_err() {
+        error!("failed to commit passkey deletion transaction");
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
+    }
+
+    StatusCode::NO_CONTENT.into_response()
 }
 
 #[cfg(test)]

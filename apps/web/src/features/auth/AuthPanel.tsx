@@ -1,9 +1,11 @@
 import { useState, type FormEvent } from "react";
 import type { AuthUser } from "../../lib/api";
 import type { VaultKdf } from "../../workers/vault";
+import { DeviceLinkPanel } from "./DeviceLinkPanel";
 import type { WebAuthnDiagnostics } from "./webauthn";
 
 export type AuthMode = "register" | "login";
+type SignedOutTab = AuthMode | "link";
 
 export type AuthBusyStep =
   | "contacting"
@@ -111,6 +113,7 @@ export interface SignedOutPanelProps {
   diagnostics: WebAuthnDiagnostics;
   onModeChange?: () => void;
   onSubmitPasskey: (mode: AuthMode, username: string) => Promise<void>;
+  onLinked?: (user: AuthUser) => void;
 }
 
 export function SignedOutPanel({
@@ -120,14 +123,15 @@ export function SignedOutPanel({
   diagnostics,
   onModeChange,
   onSubmitPasskey,
+  onLinked,
 }: SignedOutPanelProps) {
-  const [mode, setMode] = useState<AuthMode>("login");
+  const [mode, setMode] = useState<SignedOutTab>("login");
   const [username, setUsername] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
 
   const displayedError = validationError ?? error;
 
-  function switchMode(nextMode: AuthMode) {
+  function switchMode(nextMode: SignedOutTab) {
     if (busy) {
       return;
     }
@@ -138,7 +142,7 @@ export function SignedOutPanel({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) {
+    if (busy || mode === "link") {
       return;
     }
     const trimmed = username.trim();
@@ -180,54 +184,72 @@ export function SignedOutPanel({
         >
           Create Account
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === "link"}
+          className={
+            mode === "link" ? "tab-button tab-button-active" : "tab-button"
+          }
+          onClick={() => switchMode("link")}
+          disabled={busy}
+        >
+          Link with Phone
+        </button>
       </div>
 
-      <form
-        className="auth-form"
-        noValidate
-        onSubmit={(event) => void handleSubmit(event)}
-      >
-        <label className="field-label" htmlFor="auth-username">
-          Username
-        </label>
-        <input
-          id="auth-username"
-          name="username"
-          type="text"
-          className="text-input"
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          autoComplete="username webauthn"
-          placeholder="e.g. alice_01"
-          minLength={3}
-          maxLength={32}
-          value={username}
-          onChange={(event) => setUsername(event.target.value)}
-          disabled={busy}
-          required
-        />
-        <p className="field-hint">
-          3–32 characters: ASCII letters, numbers, <code>_</code> or{" "}
-          <code>-</code>. Secured with a hardware-backed passkey.
-        </p>
+      {mode === "link" ? (
+        <DeviceLinkPanel onLinked={(user) => onLinked?.(user)} />
+      ) : (
+        <>
+          <form
+            className="auth-form"
+            noValidate
+            onSubmit={(event) => void handleSubmit(event)}
+          >
+            <label className="field-label" htmlFor="auth-username">
+              Username
+            </label>
+            <input
+              id="auth-username"
+              name="username"
+              type="text"
+              className="text-input"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              autoComplete="username webauthn"
+              placeholder="e.g. alice_01"
+              minLength={3}
+              maxLength={32}
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              disabled={busy}
+              required
+            />
+            <p className="field-hint">
+              3–32 characters: ASCII letters, numbers, <code>_</code> or{" "}
+              <code>-</code>. Secured with a hardware-backed passkey.
+            </p>
 
-        <button type="submit" className="primary-button" disabled={busy}>
-          {busy
-            ? formatPasskeyBusyLabel(busyStep)
-            : mode === "register"
-              ? "Create Account with Passkey"
-              : "Sign In with Passkey"}
-        </button>
+            <button type="submit" className="primary-button" disabled={busy}>
+              {busy
+                ? formatPasskeyBusyLabel(busyStep)
+                : mode === "register"
+                  ? "Create Account with Passkey"
+                  : "Sign In with Passkey"}
+            </button>
 
-        {displayedError && (
-          <p className="form-error" role="alert">
-            {displayedError}
-          </p>
-        )}
-      </form>
+            {displayedError && (
+              <p className="form-error" role="alert">
+                {displayedError}
+              </p>
+            )}
+          </form>
 
-      <WebAuthnDiagnosticsBox diagnostics={diagnostics} />
+          <WebAuthnDiagnosticsBox diagnostics={diagnostics} />
+        </>
+      )}
     </section>
   );
 }
