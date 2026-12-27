@@ -1,0 +1,145 @@
+export interface AuthUser {
+  id: string;
+  username: string;
+  tier: string;
+}
+
+export interface ApiErrorBody {
+  error?: unknown;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export interface WebAuthnChallengeResponse<TPublicKey = Record<string, unknown>> {
+  challenge_id: string;
+  publicKey: TPublicKey;
+}
+
+export interface SerializedRegisterCredential {
+  id: string;
+  rawId: string;
+  type: "public-key";
+  response: {
+    attestationObject: string;
+    clientDataJSON: string;
+    transports?: string[];
+  };
+  extensions: Record<string, never>;
+}
+
+export interface SerializedAuthCredential {
+  id: string;
+  rawId: string;
+  type: "public-key";
+  response: {
+    authenticatorData: string;
+    clientDataJSON: string;
+    signature: string;
+    userHandle: string | null;
+  };
+  extensions: Record<string, never>;
+}
+
+async function parseErrorMessage(response: Response): Promise<string> {
+  try {
+    const contentType = response.headers?.get("content-type") ?? "";
+    if (contentType.includes("application/json")) {
+      const body = (await response.json()) as ApiErrorBody;
+      if (typeof body.error === "string" && body.error.trim().length > 0) {
+        return body.error;
+      }
+    }
+  } catch {
+    // Fall back to HTTP status message when error body is empty or non-JSON.
+  }
+
+  return response.statusText || `HTTP ${response.status}`;
+}
+
+async function apiRequest<T>(
+  path: string,
+  options: {
+    method: "GET" | "POST";
+    body?: unknown;
+  },
+): Promise<T> {
+  const init: RequestInit = {
+    method: options.method,
+    credentials: "include",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+    },
+  };
+
+  if (options.body !== undefined) {
+    init.body = JSON.stringify(options.body);
+  }
+
+  const response = await fetch(path, init);
+
+  if (!response.ok) {
+    const message = await parseErrorMessage(response);
+    throw new ApiError(response.status, message);
+  }
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
+
+  return (await response.json()) as T;
+}
+
+export function getMe(): Promise<AuthUser> {
+  return apiRequest<AuthUser>("/api/v1/auth/me", { method: "GET" });
+}
+
+export function registerStart(
+  username: string,
+): Promise<WebAuthnChallengeResponse> {
+  return apiRequest<WebAuthnChallengeResponse>("/api/v1/auth/register/start", {
+    method: "POST",
+    body: { username },
+  });
+}
+
+export function registerFinish(
+  challengeId: string,
+  credential: SerializedRegisterCredential,
+): Promise<AuthUser> {
+  return apiRequest<AuthUser>("/api/v1/auth/register/finish", {
+    method: "POST",
+    body: { challenge_id: challengeId, credential },
+  });
+}
+
+export function loginStart(
+  username: string,
+): Promise<WebAuthnChallengeResponse> {
+  return apiRequest<WebAuthnChallengeResponse>("/api/v1/auth/login/start", {
+    method: "POST",
+    body: { username },
+  });
+}
+
+export function loginFinish(
+  challengeId: string,
+  credential: SerializedAuthCredential,
+): Promise<AuthUser> {
+  return apiRequest<AuthUser>("/api/v1/auth/login/finish", {
+    method: "POST",
+    body: { challenge_id: challengeId, credential },
+  });
+}
+
+export function logout(): Promise<void> {
+  return apiRequest<void>("/api/v1/auth/logout", { method: "POST" });
+}
