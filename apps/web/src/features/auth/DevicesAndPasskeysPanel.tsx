@@ -97,7 +97,7 @@ export function DevicesAndPasskeysPanel({
   const [linkNotice, setLinkNotice] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] = useState<{
     target: PendingApprovalTarget;
-    verificationCode: string;
+    pairingCode: string;
     expiresInSecs: number;
   } | null>(null);
 
@@ -175,14 +175,14 @@ export function DevicesAndPasskeysPanel({
         const info = await inspectDeviceLink(payload.linkId, payload.approveCode);
         setPendingApproval({
           target: { kind: "payload", payload },
-          verificationCode: info.verification_code,
+          pairingCode: info.pairing_code,
           expiresInSecs: info.expires_in_secs,
         });
       } else if (pairingCode) {
         const info = await inspectDeviceLinkCode(pairingCode);
         setPendingApproval({
           target: { kind: "pairing-code", pairingCode },
-          verificationCode: info.verification_code,
+          pairingCode: info.pairing_code,
           expiresInSecs: info.expires_in_secs,
         });
       }
@@ -473,6 +473,7 @@ export function DevicesAndPasskeysPanel({
         type="submit"
         className="secondary-button"
         disabled={passkeyBusy || passkeyLabel.trim().length === 0}
+        aria-busy={passkeyBusy}
       >
         {passkeyBusy
           ? "Enrolling passkey…"
@@ -522,6 +523,12 @@ export function DevicesAndPasskeysPanel({
                   className="ghost-button"
                   onClick={() => void handleDeletePasskey(item.credential_id)}
                   disabled={passkeyBusy || passkeys.length <= 1}
+                  aria-busy={passkeyBusy}
+                  title={
+                    passkeys.length <= 1
+                      ? "At least one passkey is required"
+                      : undefined
+                  }
                 >
                   Remove
                 </button>
@@ -566,6 +573,7 @@ export function DevicesAndPasskeysPanel({
             className="secondary-button"
             onClick={() => void handleStartScan()}
             disabled={linkBusy}
+            aria-busy={linkBusy}
           >
             Scan QR with Camera
           </button>
@@ -610,7 +618,12 @@ export function DevicesAndPasskeysPanel({
             onChange={(event) => setManualCode(event.target.value)}
             disabled={linkBusy}
           />
-          <button type="submit" className="secondary-button" disabled={linkBusy}>
+          <button
+            type="submit"
+            className="secondary-button"
+            disabled={linkBusy}
+            aria-busy={linkBusy}
+          >
             {linkBusy ? "Checking…" : "Verify Code"}
           </button>
         </form>
@@ -621,18 +634,29 @@ export function DevicesAndPasskeysPanel({
             role="region"
             aria-label="Confirm device link"
           >
-            <p className="panel-subtitle">
-              Confirm this 6-digit code matches your other device:{" "}
-              <strong className="verification-code">
-                {pendingApproval.verificationCode}
-              </strong>
-            </p>
+            {pendingApproval.target.kind === "payload" ? (
+              <p className="panel-subtitle">
+                Confirm this code matches your other device:{" "}
+                <strong className="verification-code">
+                  {pendingApproval.pairingCode}
+                </strong>
+              </p>
+            ) : (
+              <p className="panel-subtitle">
+                Link code{" "}
+                <strong className="verification-code">
+                  {pendingApproval.pairingCode}
+                </strong>{" "}
+                verified. Tap Approve Device to sign in.
+              </p>
+            )}
             <div className="button-row">
               <button
                 type="button"
                 className="primary-button"
                 onClick={() => void handleApproveDevice()}
                 disabled={linkBusy}
+                aria-busy={linkBusy}
               >
                 Approve Device
               </button>

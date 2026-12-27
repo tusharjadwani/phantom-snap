@@ -52,6 +52,10 @@ export interface WebAuthnDiagnosticsBoxProps {
 export function WebAuthnDiagnosticsBox({
   diagnostics,
 }: WebAuthnDiagnosticsBoxProps) {
+  if (!import.meta.env.DEV) {
+    return null;
+  }
+
   const keysText =
     diagnostics.returnedExtensionKeys.length > 0
       ? diagnostics.returnedExtensionKeys.join(", ")
@@ -232,7 +236,12 @@ export function SignedOutPanel({
               <code>-</code>. Secured with a hardware-backed passkey.
             </p>
 
-            <button type="submit" className="primary-button" disabled={busy}>
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={busy}
+              aria-busy={busy}
+            >
               {busy
                 ? formatPasskeyBusyLabel(busyStep)
                 : mode === "register"
@@ -247,7 +256,9 @@ export function SignedOutPanel({
             )}
           </form>
 
-          <WebAuthnDiagnosticsBox diagnostics={diagnostics} />
+          {import.meta.env.DEV && (
+            <WebAuthnDiagnosticsBox diagnostics={diagnostics} />
+          )}
         </>
       )}
     </section>
@@ -404,7 +415,12 @@ export function VaultLockedPanel({
             AES-256-GCM wrapping key. Never sent to the server.
           </p>
 
-          <button type="submit" className="secondary-button" disabled={busy}>
+          <button
+            type="submit"
+            className="secondary-button"
+            disabled={busy}
+            aria-busy={busy}
+          >
             {busy
               ? "Deriving key…"
               : isFirstPinSetup
@@ -420,7 +436,9 @@ export function VaultLockedPanel({
         </p>
       )}
 
-      <WebAuthnDiagnosticsBox diagnostics={diagnostics} />
+      {import.meta.env.DEV && (
+        <WebAuthnDiagnosticsBox diagnostics={diagnostics} />
+      )}
 
       <div className="panel-footer">
         <button

@@ -292,9 +292,17 @@ body {
   color: #ffffff;
 }
 
-button:disabled {
+button:disabled,
+.ghost-button:disabled,
+.primary-button:disabled,
+.secondary-button:disabled,
+.danger-button:disabled {
   opacity: 0.6;
-  cursor: wait;
+  cursor: not-allowed;
+}
+
+button[aria-busy="true"] {
+  cursor: progress;
 }
 
 .perimeter-bar {

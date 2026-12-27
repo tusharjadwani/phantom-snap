@@ -56,7 +56,6 @@ pub struct DeviceLinkStartResponse {
     pub poll_secret: String,
     pub approve_code: String,
     pub pairing_code: String,
-    pub verification_code: String,
     pub expires_in_secs: u64,
 }
 
@@ -73,10 +72,10 @@ pub struct DeviceLinkInspectRequest {
     pub approve_code: String,
 }
 
-/// Response payload returned by `POST /api/v1/auth/link/inspect`.
+/// Response payload returned by `POST /api/v1/auth/link/inspect` and `/inspect-code`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceLinkInspectResponse {
-    pub verification_code: String,
+    pub pairing_code: String,
     pub expires_in_secs: u64,
 }
 
@@ -231,7 +230,6 @@ mod tests {
             poll_secret: "poll_456".to_string(),
             approve_code: "approve_789".to_string(),
             pairing_code: "AB23-CD45".to_string(),
-            verification_code: "123-456".to_string(),
             expires_in_secs: 90,
         };
         let json = serde_json::to_string(&start).expect("serialize DeviceLinkStartResponse");
@@ -257,7 +255,7 @@ mod tests {
         assert_eq!(decoded, inspect_req);
 
         let inspect_resp = DeviceLinkInspectResponse {
-            verification_code: "123-456".to_string(),
+            pairing_code: "AB23-CD45".to_string(),
             expires_in_secs: 84,
         };
         let json =

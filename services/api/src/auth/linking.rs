@@ -47,13 +47,6 @@ fn hash_secret(value: &str) -> [u8; 32] {
     out
 }
 
-fn generate_verification_code() -> String {
-    let mut buf = [0_u8; 4];
-    OsRng.fill_bytes(&mut buf);
-    let num = u32::from_be_bytes(buf) % 1_000_000;
-    format!("{:03}-{:03}", num / 1_000, num % 1_000)
-}
-
 /// Generates a CSPRNG 8-character Crockford-style pairing code (normalized and `XXXX-XXXX` formatted).
 fn generate_pairing_code() -> (String, String) {
     let alphabet_len = PAIRING_CODE_ALPHABET.len();
@@ -108,12 +101,14 @@ struct PendingLink {
     poll_secret_hash: [u8; 32],
     approve_code_hash: [u8; 32],
     pairing_code_hash: [u8; 32],
-    verification_code: String,
+    // Volatile RAM only (90s TTL) so QR inspect and code inspect return the same code.
+    pairing_code: String,
     state: LinkState,
 }
 
 /// In-memory bounded, single-use QR & short-code device-link store with strict 90s TTL.
-/// Stores only SHA-256 digests of `poll_secret`, `approve_code`, and normalized `pairing_code`.
+/// Stores SHA-256 digests of `poll_secret`, `approve_code`, and normalized `pairing_code`
+/// for constant-time verification.
 #[derive(Clone, Default)]
 pub struct DeviceLinkStore {
     links: Arc<Mutex<HashMap<String, PendingLink>>>,
@@ -158,7 +153,6 @@ impl DeviceLinkStore {
         let link_id = generate_session_token();
         let poll_secret = generate_session_token();
         let approve_code = generate_session_token();
-        let verification_code = generate_verification_code();
 
         let poll_secret_hash = hash_secret(&poll_secret);
         let approve_code_hash = hash_secret(&approve_code);
@@ -190,7 +184,7 @@ impl DeviceLinkStore {
                 poll_secret_hash,
                 approve_code_hash,
                 pairing_code_hash,
-                verification_code: verification_code.clone(),
+                pairing_code: pairing_code.clone(),
                 state: LinkState::Pending,
             },
         );
@@ -200,7 +194,6 @@ impl DeviceLinkStore {
             poll_secret,
             approve_code,
             pairing_code,
-            verification_code,
             expires_in_secs: LINK_TTL.as_secs(),
         })
     }
@@ -223,7 +216,7 @@ impl DeviceLinkStore {
 
         let remaining = LINK_TTL.saturating_sub(entry.created_at.elapsed());
         Some(DeviceLinkInspectResponse {
-            verification_code: entry.verification_code.clone(),
+            pairing_code: entry.pairing_code.clone(),
             expires_in_secs: remaining.as_secs(),
         })
     }
@@ -243,7 +236,7 @@ impl DeviceLinkStore {
             if is_hash_match && is_pending && is_unexpired {
                 let remaining = LINK_TTL.saturating_sub(entry.created_at.elapsed());
                 matched = Some(DeviceLinkInspectResponse {
-                    verification_code: entry.verification_code.clone(),
+                    pairing_code: entry.pairing_code.clone(),
                     expires_in_secs: remaining.as_secs(),
                 });
             }
@@ -496,19 +489,6 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn verification_code_has_nnn_nnn_format() {
-        let store = DeviceLinkStore::new();
-        let created = store.create_link().expect("create link");
-        assert_eq!(created.verification_code.len(), 7);
-        assert_eq!(created.verification_code.as_bytes()[3], b'-');
-        assert!(created
-            .verification_code
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| i == 3 || b.is_ascii_digit()));
-    }
-
-    #[test]
     fn pairing_code_uses_unambiguous_alphabet_and_normalizes_input() {
         let store = DeviceLinkStore::new();
         let created = store.create_link().expect("create link");
@@ -540,7 +520,7 @@ mod tests {
         let inspected = store
             .inspect_by_code(&lower_no_hyphen)
             .expect("inspect valid pairing code");
-        assert_eq!(inspected.verification_code, created.verification_code);
+        assert_eq!(inspected.pairing_code, created.pairing_code);
 
         assert!(store.approve_by_code(&lower_no_hyphen, user_id));
         assert!(store.inspect_by_code(&created.pairing_code).is_none());
@@ -573,7 +553,7 @@ mod tests {
         let inspected = store
             .inspect_link(&created.link_id, &created.approve_code)
             .expect("inspect valid link");
-        assert_eq!(inspected.verification_code, created.verification_code);
+        assert_eq!(inspected.pairing_code, created.pairing_code);
 
         assert_eq!(
             store.poll_link(&created.link_id, &created.poll_secret),
