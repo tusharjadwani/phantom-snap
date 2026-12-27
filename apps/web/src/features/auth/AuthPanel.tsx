@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import type { AuthUser } from "../../lib/api";
 import type { VaultKdf } from "../../workers/vault";
+import type { WebAuthnDiagnostics } from "./webauthn";
 
 export type AuthMode = "register" | "login";
 
@@ -22,14 +23,6 @@ export interface UnlockedVaultInfo {
   kdf: VaultKdf;
 }
 
-export interface SignedOutPanelProps {
-  busy: boolean;
-  busyStep: AuthBusyStep | null;
-  error: string | null;
-  onModeChange?: () => void;
-  onSubmitPasskey: (mode: AuthMode, username: string) => Promise<void>;
-}
-
 const USERNAME_PATTERN = /^[a-zA-Z0-9_-]{3,32}$/;
 
 function formatKdfLabel(kdf: VaultKdf): string {
@@ -42,16 +35,89 @@ function formatPasskeyBusyLabel(busyStep: AuthBusyStep | null): string {
       return "Contacting server…";
     case "verifying":
       return "Verifying…";
+    case "unlocking":
+      return "Unlocking…";
     case "waiting-passkey":
     default:
       return "Waiting for passkey…";
   }
 }
 
+export interface WebAuthnDiagnosticsBoxProps {
+  diagnostics: WebAuthnDiagnostics;
+}
+
+export function WebAuthnDiagnosticsBox({
+  diagnostics,
+}: WebAuthnDiagnosticsBoxProps) {
+  const keysText =
+    diagnostics.returnedExtensionKeys.length > 0
+      ? diagnostics.returnedExtensionKeys.join(", ")
+      : "none";
+
+  return (
+    <details className="diagnostics-box">
+      <summary className="diagnostics-summary">WebAuthn Diagnostics</summary>
+      <dl className="diagnostics-grid">
+        <div className="diagnostics-row">
+          <dt>step</dt>
+          <dd>{diagnostics.step}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>httpStatus</dt>
+          <dd>{diagnostics.httpStatus ?? "—"}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>allowCredentialsCount</dt>
+          <dd>{diagnostics.allowCredentialsCount ?? "—"}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>prfRequested</dt>
+          <dd>{String(diagnostics.prfRequested)}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>prfEnabled</dt>
+          <dd>{String(diagnostics.prfEnabled)}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>prfOutputReceived</dt>
+          <dd>{String(diagnostics.prfOutputReceived)}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>prfRetriedWithoutExt</dt>
+          <dd>{String(diagnostics.prfRetriedWithoutExt)}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>returnedExtensionKeys</dt>
+          <dd>{keysText}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>errorName</dt>
+          <dd>{diagnostics.errorName ?? "—"}</dd>
+        </div>
+        <div className="diagnostics-row">
+          <dt>errorMessage</dt>
+          <dd>{diagnostics.errorMessage ?? "—"}</dd>
+        </div>
+      </dl>
+    </details>
+  );
+}
+
+export interface SignedOutPanelProps {
+  busy: boolean;
+  busyStep: AuthBusyStep | null;
+  error: string | null;
+  diagnostics: WebAuthnDiagnostics;
+  onModeChange?: () => void;
+  onSubmitPasskey: (mode: AuthMode, username: string) => Promise<void>;
+}
+
 export function SignedOutPanel({
   busy,
   busyStep,
   error,
+  diagnostics,
   onModeChange,
   onSubmitPasskey,
 }: SignedOutPanelProps) {
@@ -116,7 +182,11 @@ export function SignedOutPanel({
         </button>
       </div>
 
-      <form className="auth-form" onSubmit={(event) => void handleSubmit(event)}>
+      <form
+        className="auth-form"
+        noValidate
+        onSubmit={(event) => void handleSubmit(event)}
+      >
         <label className="field-label" htmlFor="auth-username">
           Username
         </label>
@@ -156,6 +226,8 @@ export function SignedOutPanel({
           </p>
         )}
       </form>
+
+      <WebAuthnDiagnosticsBox diagnostics={diagnostics} />
     </section>
   );
 }
@@ -164,8 +236,10 @@ export interface VaultLockedPanelProps {
   user: AuthUser;
   vaultInfo: LockedVaultInfo;
   busy: boolean;
+  busyStep: AuthBusyStep | null;
   error: string | null;
   notice: string | null;
+  diagnostics: WebAuthnDiagnostics;
   onUnlockWithPasskey: () => Promise<void>;
   onUnlockWithPin: (pin: string) => Promise<void>;
   onLogout: () => Promise<void>;
@@ -175,8 +249,10 @@ export function VaultLockedPanel({
   user,
   vaultInfo,
   busy,
+  busyStep,
   error,
   notice,
+  diagnostics,
   onUnlockWithPasskey,
   onUnlockWithPin,
   onLogout,
@@ -241,7 +317,7 @@ export function VaultLockedPanel({
           onClick={() => void onUnlockWithPasskey()}
           disabled={busy}
         >
-          {busy ? "Unlocking…" : "Unlock with Passkey"}
+          {busy ? formatPasskeyBusyLabel(busyStep) : "Unlock with Passkey"}
         </button>
 
         <button
@@ -260,6 +336,7 @@ export function VaultLockedPanel({
       {showPinForm && (
         <form
           className="auth-form pin-form"
+          noValidate
           onSubmit={(event) => void handlePinSubmit(event)}
         >
           <label className="field-label" htmlFor="vault-pin">
@@ -320,6 +397,8 @@ export function VaultLockedPanel({
           {displayedError}
         </p>
       )}
+
+      <WebAuthnDiagnosticsBox diagnostics={diagnostics} />
 
       <div className="panel-footer">
         <button

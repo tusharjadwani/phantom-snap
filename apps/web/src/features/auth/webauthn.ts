@@ -61,17 +61,76 @@ export interface RequestOptionsJson {
   };
 }
 
+export type WebAuthnDiagnosticStep =
+  | "idle"
+  | "api_start"
+  | "browser_ceremony"
+  | "api_finish"
+  | "vault_unlock"
+  | "done"
+  | "error";
+
+export interface WebAuthnDiagnostics {
+  step: WebAuthnDiagnosticStep;
+  httpStatus: number | null;
+  allowCredentialsCount: number | null;
+  prfRequested: boolean;
+  prfEnabled: boolean;
+  prfOutputReceived: boolean;
+  prfRetriedWithoutExt: boolean;
+  returnedExtensionKeys: string[];
+  errorName: string | null;
+  errorMessage: string | null;
+}
+
+export const INITIAL_WEBAUTHN_DIAGNOSTICS: WebAuthnDiagnostics = {
+  step: "idle",
+  httpStatus: null,
+  allowCredentialsCount: null,
+  prfRequested: false,
+  prfEnabled: false,
+  prfOutputReceived: false,
+  prfRetriedWithoutExt: false,
+  returnedExtensionKeys: [],
+  errorName: null,
+  errorMessage: null,
+};
+
 export interface PrfExtractionResult {
   prfBytes: Uint8Array | null;
   prfEnabled: boolean;
+  returnedExtensionKeys: string[];
 }
 
 export interface RegistrationCeremonyResult extends PrfExtractionResult {
   credential: SerializedRegisterCredential;
+  prfRequested: boolean;
+  prfRetriedWithoutExt: boolean;
 }
 
 export interface AuthenticationCeremonyResult extends PrfExtractionResult {
   credential: SerializedAuthCredential;
+  prfRequested: boolean;
+  prfRetriedWithoutExt: boolean;
+}
+
+export class WebAuthnCeremonyError extends Error {
+  readonly errorName: string;
+  readonly prfRequested: boolean;
+  readonly prfRetriedWithoutExt: boolean;
+
+  constructor(
+    errorName: string,
+    displayMessage: string,
+    prfRequested: boolean,
+    prfRetriedWithoutExt: boolean,
+  ) {
+    super(displayMessage);
+    this.name = errorName;
+    this.errorName = errorName;
+    this.prfRequested = prfRequested;
+    this.prfRetriedWithoutExt = prfRetriedWithoutExt;
+  }
 }
 
 interface PrfExtensionBinaryInput {
@@ -83,6 +142,31 @@ interface PrfExtensionBinaryInput {
 
 interface ExtensionsWithPrf extends AuthenticationExtensionsClientInputs {
   prf?: PrfExtensionBinaryInput;
+}
+
+const DEFAULT_WEBAUTHN_TIMEOUT_MS = 60_000;
+const MAX_WEBAUTHN_TIMEOUT_MS = 60_000;
+const WEBAUTHN_TIMEOUT_GRACE_MS = 3_000;
+
+let activeAbortController: AbortController | null = null;
+
+/**
+ * Aborts any in-flight WebAuthn ceremony so Chrome/Android Credential Manager
+ * does not stay locked in `OperationError: A request is already pending`.
+ */
+export function abortPendingWebAuthn(): void {
+  if (activeAbortController) {
+    const controller = activeAbortController;
+    activeAbortController = null;
+    controller.abort();
+  }
+}
+
+function clampTimeoutMs(timeoutMs?: number): number {
+  if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.min(timeoutMs, MAX_WEBAUTHN_TIMEOUT_MS);
+  }
+  return DEFAULT_WEBAUTHN_TIMEOUT_MS;
 }
 
 /**
@@ -156,16 +240,21 @@ function convertCredentialDescriptors(
   descriptors?: CredentialDescriptorJson[],
   includeTransports = true,
 ): PublicKeyCredentialDescriptor[] | undefined {
-  if (!descriptors) {
+  if (!Array.isArray(descriptors)) {
     return undefined;
   }
-  return descriptors.map((descriptor) => ({
-    id: base64UrlDecode(descriptor.id),
-    type: descriptor.type,
-    ...(includeTransports && descriptor.transports
-      ? { transports: descriptor.transports }
-      : {}),
-  }));
+  return descriptors.map((descriptor) => {
+    if (!descriptor || typeof descriptor.id !== "string" || descriptor.id.length === 0) {
+      throw new Error("Invalid credential descriptor ID in WebAuthn challenge");
+    }
+    return {
+      id: base64UrlDecode(descriptor.id),
+      type: descriptor.type || "public-key",
+      ...(includeTransports && descriptor.transports
+        ? { transports: descriptor.transports }
+        : {}),
+    };
+  });
 }
 
 /**
@@ -186,9 +275,14 @@ export function toPublicKeyCreationOptions(
     },
     challenge: base64UrlDecode(json.challenge),
     pubKeyCredParams: json.pubKeyCredParams,
-    ...(json.timeout !== undefined ? { timeout: json.timeout } : {}),
+    timeout: clampTimeoutMs(json.timeout),
     ...(json.excludeCredentials
-      ? { excludeCredentials: convertCredentialDescriptors(json.excludeCredentials, true) }
+      ? {
+          excludeCredentials: convertCredentialDescriptors(
+            json.excludeCredentials,
+            true,
+          ),
+        }
       : {}),
     ...(json.authenticatorSelection
       ? { authenticatorSelection: json.authenticatorSelection }
@@ -212,7 +306,7 @@ export function toPublicKeyRequestOptions(
 
   return {
     challenge: base64UrlDecode(json.challenge),
-    ...(json.timeout !== undefined ? { timeout: json.timeout } : {}),
+    timeout: clampTimeoutMs(json.timeout),
     ...(json.rpId ? { rpId: json.rpId } : {}),
     ...(json.allowCredentials
       ? {
@@ -232,22 +326,32 @@ export function toPublicKeyRequestOptions(
 /**
  * Extracts WebAuthn Level 3 PRF output locally into a standalone Uint8Array copy.
  * Callers must transfer or zeroize the returned buffer immediately after use.
+ * Records only returned extension key names (never values) for diagnostics.
  */
 export function extractPrfResults(
   credential: Pick<PublicKeyCredential, "getClientExtensionResults">,
 ): PrfExtractionResult {
-  const results = credential.getClientExtensionResults() as ClientExtensionResultsWithPrf;
+  const rawResults =
+    typeof credential.getClientExtensionResults === "function"
+      ? credential.getClientExtensionResults()
+      : null;
+  const returnedExtensionKeys =
+    rawResults && typeof rawResults === "object"
+      ? Object.keys(rawResults)
+      : [];
+  const results = rawResults as ClientExtensionResultsWithPrf | null;
   const prf = results?.prf;
   const prfEnabled = Boolean(prf?.enabled);
   const first = prf?.results?.first;
 
   if (!first) {
-    return { prfBytes: null, prfEnabled };
+    return { prfBytes: null, prfEnabled, returnedExtensionKeys };
   }
 
   return {
     prfBytes: copyBufferSource(first),
     prfEnabled,
+    returnedExtensionKeys,
   };
 }
 
@@ -257,9 +361,11 @@ export function extractPrfResults(
  */
 export function serializeRegistrationCredential(
   credential: PublicKeyCredential,
+  meta?: { prfRequested?: boolean; prfRetriedWithoutExt?: boolean },
 ): RegistrationCeremonyResult {
   const response = credential.response as AuthenticatorAttestationResponse;
-  const { prfBytes, prfEnabled } = extractPrfResults(credential);
+  const { prfBytes, prfEnabled, returnedExtensionKeys } =
+    extractPrfResults(credential);
   const rawTransports =
     typeof response.getTransports === "function"
       ? response.getTransports()
@@ -282,6 +388,9 @@ export function serializeRegistrationCredential(
     },
     prfBytes,
     prfEnabled,
+    returnedExtensionKeys,
+    prfRequested: Boolean(meta?.prfRequested),
+    prfRetriedWithoutExt: Boolean(meta?.prfRetriedWithoutExt),
   };
 }
 
@@ -291,9 +400,11 @@ export function serializeRegistrationCredential(
  */
 export function serializeAuthenticationCredential(
   credential: PublicKeyCredential,
+  meta?: { prfRequested?: boolean; prfRetriedWithoutExt?: boolean },
 ): AuthenticationCeremonyResult {
   const response = credential.response as AuthenticatorAssertionResponse;
-  const { prfBytes, prfEnabled } = extractPrfResults(credential);
+  const { prfBytes, prfEnabled, returnedExtensionKeys } =
+    extractPrfResults(credential);
 
   return {
     credential: {
@@ -314,11 +425,11 @@ export function serializeAuthenticationCredential(
     },
     prfBytes,
     prfEnabled,
+    returnedExtensionKeys,
+    prfRequested: Boolean(meta?.prfRequested),
+    prfRetriedWithoutExt: Boolean(meta?.prfRetriedWithoutExt),
   };
 }
-
-const DEFAULT_WEBAUTHN_TIMEOUT_MS = 120_000;
-const WEBAUTHN_TIMEOUT_GRACE_MS = 5_000;
 
 function extractErrorName(error: unknown): string {
   if (
@@ -332,57 +443,126 @@ function extractErrorName(error: unknown): string {
   return "";
 }
 
-function formatWebAuthnError(error: unknown, fallback: string): Error {
+function defaultMessageForWebAuthnError(name: string, fallback: string): string {
+  switch (name) {
+    case "InvalidStateError":
+      return "This authenticator is in an invalid state or already holds a conflicting passkey.";
+    case "NotSupportedError":
+      return "This browser or passkey provider does not support the requested WebAuthn feature.";
+    case "TypeError":
+      return "Invalid WebAuthn options were rejected by the browser.";
+    case "NotAllowedError":
+      return "The passkey request was cancelled, timed out, or denied by the device.";
+    case "OperationError":
+      return "A previous passkey request was still pending. It has been cancelled—please try again.";
+    case "SecurityError":
+      return "The passkey request was blocked due to an origin or RP ID mismatch.";
+    case "TimeoutError":
+      return "Passkey prompt timed out and was cancelled. Please try again.";
+    default:
+      return fallback;
+  }
+}
+
+function formatWebAuthnError(
+  error: unknown,
+  fallback: string,
+  prfRequested: boolean,
+  prfRetriedWithoutExt: boolean,
+): WebAuthnCeremonyError {
+  if (error instanceof WebAuthnCeremonyError) {
+    return error;
+  }
+
+  if (typeof error === "string" && error.trim().length > 0) {
+    return new WebAuthnCeremonyError(
+      "UnknownError",
+      error.trim(),
+      prfRequested,
+      prfRetriedWithoutExt,
+    );
+  }
+
   if (
     typeof error === "object" &&
     error !== null &&
     ("name" in error || "message" in error)
   ) {
-    const name = extractErrorName(error);
-    const message =
-      "message" in error && typeof (error as { message: unknown }).message === "string"
+    const name = extractErrorName(error) || "UnknownError";
+    const rawMessage =
+      "message" in error &&
+      typeof (error as { message: unknown }).message === "string"
         ? (error as { message: string }).message.trim()
         : "";
-    if (name && message) {
-      return new Error(`${name}: ${message}`);
-    }
-    if (name) {
-      return new Error(name);
-    }
-    if (message) {
-      return new Error(message);
-    }
+    const message =
+      rawMessage || defaultMessageForWebAuthnError(name, fallback);
+    return new WebAuthnCeremonyError(
+      name,
+      `${name}: ${message}`,
+      prfRequested,
+      prfRetriedWithoutExt,
+    );
   }
-  return new Error(fallback);
+
+  return new WebAuthnCeremonyError(
+    "UnknownError",
+    fallback,
+    prfRequested,
+    prfRetriedWithoutExt,
+  );
 }
 
 function isPrfUnsupportedError(error: unknown): boolean {
   const name = extractErrorName(error);
-  return name === "NotSupportedError" || name === "TypeError";
+  return (
+    name === "NotSupportedError" ||
+    name === "TypeError" ||
+    name === "InvalidStateError"
+  );
 }
 
-async function invokeWithTimeout<T>(
-  operation: () => Promise<T>,
+/**
+ * Runs a WebAuthn browser call with a real AbortController signal so timeouts
+ * and retries actually cancel the underlying OS/Credential Manager prompt.
+ */
+async function invokeWithAbortableTimeout<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number | undefined,
   timeoutMessage: string,
 ): Promise<T> {
+  // Always abort any leftover request before starting a new ceremony.
+  abortPendingWebAuthn();
+
+  const controller = new AbortController();
+  activeAbortController = controller;
+  let timedOut = false;
+
   const effectiveTimeoutMs =
-    (timeoutMs && timeoutMs > 0 ? timeoutMs : DEFAULT_WEBAUTHN_TIMEOUT_MS) +
-    WEBAUTHN_TIMEOUT_GRACE_MS;
+    clampTimeoutMs(timeoutMs) + WEBAUTHN_TIMEOUT_GRACE_MS;
 
   let timerId: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      operation(),
+      operation(controller.signal).catch((error: unknown) => {
+        if (timedOut) {
+          throw { name: "TimeoutError", message: timeoutMessage };
+        }
+        throw error;
+      }),
       new Promise<never>((_, reject) => {
         timerId = setTimeout(() => {
-          reject(new Error(`TimeoutError: ${timeoutMessage}`));
+          timedOut = true;
+          controller.abort();
+          reject({ name: "TimeoutError", message: timeoutMessage });
         }, effectiveTimeoutMs);
       }),
     ]);
   } finally {
     if (timerId !== undefined) {
       clearTimeout(timerId);
+    }
+    if (activeAbortController === controller) {
+      activeAbortController = null;
     }
   }
 }
@@ -395,29 +575,50 @@ export async function createPasskeyCredential(
     !navigator.credentials ||
     typeof navigator.credentials.create !== "function"
   ) {
-    throw new Error("Passkeys are not supported in this browser.");
+    throw new WebAuthnCeremonyError(
+      "NotSupportedError",
+      "NotSupportedError: Passkeys are not supported in this browser.",
+      false,
+      false,
+    );
   }
 
   const publicKey = toPublicKeyCreationOptions(
     publicKeyJson as unknown as CreationOptionsJson,
   );
+  const prfRequested = Boolean(
+    (publicKey.extensions as ExtensionsWithPrf | undefined)?.prf,
+  );
 
   let credential: Credential | null;
   try {
-    credential = await invokeWithTimeout(
-      () => navigator.credentials.create({ publicKey }),
+    credential = await invokeWithAbortableTimeout(
+      (signal) => navigator.credentials.create({ publicKey, signal }),
       publicKey.timeout,
-      "Passkey registration timed out. Please try again.",
+      "Passkey registration timed out and was cancelled. Please try again.",
     );
   } catch (error: unknown) {
-    throw formatWebAuthnError(error, "Passkey registration failed.");
+    throw formatWebAuthnError(
+      error,
+      "Passkey registration failed.",
+      prfRequested,
+      false,
+    );
   }
 
   if (!(credential instanceof PublicKeyCredential)) {
-    throw new Error("Passkey registration was cancelled or failed.");
+    throw new WebAuthnCeremonyError(
+      "NotAllowedError",
+      "NotAllowedError: Passkey registration was cancelled or returned no credential.",
+      prfRequested,
+      false,
+    );
   }
 
-  return serializeRegistrationCredential(credential);
+  return serializeRegistrationCredential(credential, {
+    prfRequested,
+    prfRetriedWithoutExt: false,
+  });
 }
 
 export async function getPasskeyCredential(
@@ -428,47 +629,76 @@ export async function getPasskeyCredential(
     !navigator.credentials ||
     typeof navigator.credentials.get !== "function"
   ) {
-    throw new Error("Passkeys are not supported in this browser.");
+    throw new WebAuthnCeremonyError(
+      "NotSupportedError",
+      "NotSupportedError: Passkeys are not supported in this browser.",
+      false,
+      false,
+    );
   }
 
   const publicKey = toPublicKeyRequestOptions(
     publicKeyJson as unknown as RequestOptionsJson,
   );
-  const hasPrfExtension = Boolean(
+  const prfRequested = Boolean(
     (publicKey.extensions as ExtensionsWithPrf | undefined)?.prf,
   );
+  let prfRetriedWithoutExt = false;
 
   let credential: Credential | null;
   try {
-    credential = await invokeWithTimeout(
-      () => navigator.credentials.get({ publicKey }),
+    credential = await invokeWithAbortableTimeout(
+      (signal) => navigator.credentials.get({ publicKey, signal }),
       publicKey.timeout,
-      "Passkey prompt timed out. Please try again.",
+      "Passkey prompt timed out and was cancelled. Please try again.",
     );
   } catch (error: unknown) {
-    if (hasPrfExtension && isPrfUnsupportedError(error)) {
+    if (prfRequested && isPrfUnsupportedError(error)) {
+      prfRetriedWithoutExt = true;
       const publicKeyWithoutExtensions: PublicKeyCredentialRequestOptions = {
         ...publicKey,
       };
       delete publicKeyWithoutExtensions.extensions;
 
       try {
-        credential = await invokeWithTimeout(
-          () => navigator.credentials.get({ publicKey: publicKeyWithoutExtensions }),
+        credential = await invokeWithAbortableTimeout(
+          (signal) =>
+            navigator.credentials.get({
+              publicKey: publicKeyWithoutExtensions,
+              signal,
+            }),
           publicKeyWithoutExtensions.timeout,
-          "Passkey prompt timed out. Please try again.",
+          "Passkey prompt timed out and was cancelled. Please try again.",
         );
       } catch (retryError: unknown) {
-        throw formatWebAuthnError(retryError, "Passkey sign-in failed.");
+        throw formatWebAuthnError(
+          retryError,
+          "Passkey sign-in failed.",
+          prfRequested,
+          true,
+        );
       }
     } else {
-      throw formatWebAuthnError(error, "Passkey sign-in failed.");
+      throw formatWebAuthnError(
+        error,
+        "Passkey sign-in failed.",
+        prfRequested,
+        false,
+      );
     }
   }
 
   if (!(credential instanceof PublicKeyCredential)) {
-    throw new Error("Passkey sign-in was cancelled or failed.");
+    throw new WebAuthnCeremonyError(
+      "NotAllowedError",
+      "NotAllowedError: Passkey sign-in was cancelled or returned no credential.",
+      prfRequested,
+      prfRetriedWithoutExt,
+    );
   }
 
-  return serializeAuthenticationCredential(credential);
+  return serializeAuthenticationCredential(credential, {
+    prfRequested,
+    prfRetriedWithoutExt,
+  });
 }

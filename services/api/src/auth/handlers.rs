@@ -198,6 +198,45 @@ fn inject_prf_registration_extension(challenge: &mut Value) -> Result<(), Status
     Ok(())
 }
 
+/// Overrides `webauthn-rs` 0.5's default `residentKey: "discouraged"` on registration
+/// so Android Credential Manager and desktop passkey managers create discoverable
+/// (resident) passkeys without forcing `cross-platform` attachment.
+fn enforce_discoverable_passkey_selection(challenge: &mut Value) -> Result<(), StatusCode> {
+    let public_key = challenge
+        .get_mut("publicKey")
+        .and_then(Value::as_object_mut)
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let selection = public_key
+        .entry("authenticatorSelection")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+
+    let selection_map = selection
+        .as_object_mut()
+        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    selection_map.insert(
+        "residentKey".to_string(),
+        Value::String("required".to_string()),
+    );
+    selection_map.insert("requireResidentKey".to_string(), Value::Bool(true));
+    if !selection_map.contains_key("userVerification") {
+        selection_map.insert(
+            "userVerification".to_string(),
+            Value::String("required".to_string()),
+        );
+    }
+    if selection_map
+        .get("authenticatorAttachment")
+        .and_then(Value::as_str)
+        == Some("cross-platform")
+    {
+        selection_map.remove("authenticatorAttachment");
+    }
+
+    Ok(())
+}
+
 /// Splices the W3C WebAuthn Level 3 `prf.eval.first` salt into authentication options.
 ///
 /// `webauthn-rs` 0.5 only exposes CTAP2 `hmac-secret` directly, so we attach the
@@ -305,6 +344,10 @@ async fn register_start(
     };
 
     if let Err(status) = inject_prf_registration_extension(&mut challenge_json) {
+        return json_error(status, "internal error");
+    }
+
+    if let Err(status) = enforce_discoverable_passkey_selection(&mut challenge_json) {
         return json_error(status, "internal error");
     }
 
@@ -707,8 +750,8 @@ async fn me(user: AuthenticatedUser) -> Json<AuthUserResponse> {
 #[cfg(test)]
 mod tests {
     use super::{
-        inject_prf_authentication_extension, inject_prf_registration_extension, validate_username,
-        PRF_EXTENSION_SALT,
+        enforce_discoverable_passkey_selection, inject_prf_authentication_extension,
+        inject_prf_registration_extension, validate_username, PRF_EXTENSION_SALT,
     };
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -724,6 +767,47 @@ mod tests {
         inject_prf_registration_extension(&mut challenge)
             .expect("inject registration PRF extension");
 
+        assert_eq!(
+            challenge.pointer("/publicKey/extensions/prf"),
+            Some(&serde_json::json!({}))
+        );
+    }
+
+    #[test]
+    fn registration_requires_discoverable_resident_key() {
+        let mut challenge = serde_json::json!({
+            "publicKey": {
+                "challenge": "abc",
+                "authenticatorSelection": {
+                    "residentKey": "discouraged",
+                    "requireResidentKey": false,
+                    "userVerification": "required",
+                    "authenticatorAttachment": "cross-platform"
+                }
+            }
+        });
+
+        inject_prf_registration_extension(&mut challenge)
+            .expect("inject registration PRF extension");
+        enforce_discoverable_passkey_selection(&mut challenge)
+            .expect("enforce discoverable passkey selection");
+
+        assert_eq!(
+            challenge.pointer("/publicKey/authenticatorSelection/residentKey"),
+            Some(&serde_json::json!("required"))
+        );
+        assert_eq!(
+            challenge.pointer("/publicKey/authenticatorSelection/requireResidentKey"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            challenge.pointer("/publicKey/authenticatorSelection/userVerification"),
+            Some(&serde_json::json!("required"))
+        );
+        assert_eq!(
+            challenge.pointer("/publicKey/authenticatorSelection/authenticatorAttachment"),
+            None
+        );
         assert_eq!(
             challenge.pointer("/publicKey/extensions/prf"),
             Some(&serde_json::json!({}))
