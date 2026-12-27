@@ -1,5 +1,6 @@
+use phantom_snap_api::auth::resolve_webauthn_config;
 use phantom_snap_api::db::connect_and_migrate;
-use phantom_snap_api::{build_router_with_db, resolve_allowed_origin, resolve_port};
+use phantom_snap_api::{build_router_with_auth, resolve_allowed_origin, resolve_port};
 use std::env;
 use std::net::SocketAddr;
 use std::process::ExitCode;
@@ -18,6 +19,14 @@ async fn main() -> ExitCode {
     let allowed_origin = resolve_allowed_origin();
     let port = match resolve_port() {
         Ok(port) => port,
+        Err(err) => {
+            error!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let auth_config = match resolve_webauthn_config() {
+        Ok(config) => config,
         Err(err) => {
             error!("{err}");
             return ExitCode::FAILURE;
@@ -45,7 +54,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let app = match build_router_with_db(&allowed_origin, Some(pool)) {
+    let app = match build_router_with_auth(&allowed_origin, Some(pool), Some(auth_config)) {
         Ok(router) => router,
         Err(err) => {
             error!("{err}");
