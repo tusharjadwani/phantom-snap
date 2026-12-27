@@ -55,8 +55,15 @@ pub struct DeviceLinkStartResponse {
     pub link_id: String,
     pub poll_secret: String,
     pub approve_code: String,
+    pub pairing_code: String,
     pub verification_code: String,
     pub expires_in_secs: u64,
+}
+
+/// Request payload for `POST /api/v1/auth/link/inspect-code` and `/approve-code`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceLinkCodeRequest {
+    pub pairing_code: String,
 }
 
 /// Request payload for `POST /api/v1/auth/link/inspect`.
@@ -97,7 +104,7 @@ pub struct DeviceLinkPollResponse {
 #[cfg(test)]
 mod tests {
     use super::{
-        AddPasskeyStartRequest, AuthUserResponse, DeviceLinkApproveRequest,
+        AddPasskeyStartRequest, AuthUserResponse, DeviceLinkApproveRequest, DeviceLinkCodeRequest,
         DeviceLinkInspectRequest, DeviceLinkInspectResponse, DeviceLinkPollRequest,
         DeviceLinkPollResponse, DeviceLinkStartResponse, HealthResponse, LoginStartRequest,
         PasskeySummary, ReadinessResponse, RegisterStartRequest,
@@ -223,6 +230,7 @@ mod tests {
             link_id: "link_123".to_string(),
             poll_secret: "poll_456".to_string(),
             approve_code: "approve_789".to_string(),
+            pairing_code: "AB23-CD45".to_string(),
             verification_code: "123-456".to_string(),
             expires_in_secs: 90,
         };
@@ -230,6 +238,14 @@ mod tests {
         let decoded: DeviceLinkStartResponse =
             serde_json::from_str(&json).expect("deserialize DeviceLinkStartResponse");
         assert_eq!(decoded, start);
+
+        let code_req = DeviceLinkCodeRequest {
+            pairing_code: "AB23-CD45".to_string(),
+        };
+        let json = serde_json::to_string(&code_req).expect("serialize DeviceLinkCodeRequest");
+        let decoded: DeviceLinkCodeRequest =
+            serde_json::from_str(&json).expect("deserialize DeviceLinkCodeRequest");
+        assert_eq!(decoded, code_req);
 
         let inspect_req = DeviceLinkInspectRequest {
             link_id: "link_123".to_string(),

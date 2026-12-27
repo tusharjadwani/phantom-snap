@@ -108,6 +108,7 @@ export interface DeviceLinkStartResponse {
   link_id: string;
   poll_secret: string;
   approve_code: string;
+  pairing_code: string;
   verification_code: string;
   expires_in_secs: number;
 }
@@ -191,6 +192,25 @@ export function approveDeviceLink(
   return apiRequest<void>("/api/v1/auth/link/approve", {
     method: "POST",
     body: { link_id: linkId, approve_code: approveCode },
+  });
+}
+
+export function inspectDeviceLinkCode(
+  pairingCode: string,
+): Promise<DeviceLinkInspectResponse> {
+  return apiRequest<DeviceLinkInspectResponse>(
+    "/api/v1/auth/link/inspect-code",
+    {
+      method: "POST",
+      body: { pairing_code: pairingCode },
+    },
+  );
+}
+
+export function approveDeviceLinkCode(pairingCode: string): Promise<void> {
+  return apiRequest<void>("/api/v1/auth/link/approve-code", {
+    method: "POST",
+    body: { pairing_code: pairingCode },
   });
 }
 

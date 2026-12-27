@@ -11,11 +11,11 @@ use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use shared_proto::{
-    AuthUserResponse, DeviceLinkApproveRequest, DeviceLinkInspectRequest,
+    AuthUserResponse, DeviceLinkApproveRequest, DeviceLinkCodeRequest, DeviceLinkInspectRequest,
     DeviceLinkInspectResponse, DeviceLinkPollRequest, DeviceLinkPollResponse,
     DeviceLinkStartResponse,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -25,6 +25,11 @@ use uuid::Uuid;
 pub const LINK_TTL: Duration = Duration::from_secs(90);
 pub const MAX_PENDING_LINKS: usize = 2_000;
 const INVALID_LINK_MESSAGE: &str = "invalid or expired link request";
+const RATE_LIMIT_MESSAGE: &str = "too many pairing code attempts";
+const PAIRING_CODE_ALPHABET: &[u8] = b"23456789ABCDEFGHJKMNPQRSTVWXYZ";
+const PAIRING_CODE_LEN: usize = 8;
+const CODE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const CODE_RATE_LIMIT_MAX_REQUESTS: usize = 10;
 
 #[derive(Serialize)]
 struct ErrorResponse {
@@ -49,6 +54,50 @@ fn generate_verification_code() -> String {
     format!("{:03}-{:03}", num / 1_000, num % 1_000)
 }
 
+/// Generates a CSPRNG 8-character Crockford-style pairing code (normalized and `XXXX-XXXX` formatted).
+fn generate_pairing_code() -> (String, String) {
+    let alphabet_len = PAIRING_CODE_ALPHABET.len();
+    let max_unbiased = (256 / alphabet_len) * alphabet_len;
+    let mut chars = Vec::with_capacity(PAIRING_CODE_LEN);
+    let mut byte = [0_u8; 1];
+
+    while chars.len() < PAIRING_CODE_LEN {
+        OsRng.fill_bytes(&mut byte);
+        let val = usize::from(byte[0]);
+        if val < max_unbiased {
+            chars.push(PAIRING_CODE_ALPHABET[val % alphabet_len] as char);
+        }
+    }
+
+    let normalized: String = chars.iter().collect();
+    let formatted = format!("{}-{}", &normalized[..4], &normalized[4..]);
+    (normalized, formatted)
+}
+
+/// Normalizes user input by trimming, uppercasing, and stripping hyphens and spaces.
+/// Returns `Some(normalized_8_chars)` only if every character is in `PAIRING_CODE_ALPHABET`.
+pub fn normalize_pairing_code(raw: &str) -> Option<String> {
+    let mut normalized = String::with_capacity(PAIRING_CODE_LEN);
+    for ch in raw.trim().chars() {
+        if ch == '-' || ch == ' ' {
+            continue;
+        }
+        let upper = ch.to_ascii_uppercase();
+        if !upper.is_ascii() || !PAIRING_CODE_ALPHABET.contains(&(upper as u8)) {
+            return None;
+        }
+        normalized.push(upper);
+        if normalized.len() > PAIRING_CODE_LEN {
+            return None;
+        }
+    }
+    if normalized.len() == PAIRING_CODE_LEN {
+        Some(normalized)
+    } else {
+        None
+    }
+}
+
 enum LinkState {
     Pending,
     Approved { user_id: Uuid },
@@ -58,15 +107,17 @@ struct PendingLink {
     created_at: Instant,
     poll_secret_hash: [u8; 32],
     approve_code_hash: [u8; 32],
+    pairing_code_hash: [u8; 32],
     verification_code: String,
     state: LinkState,
 }
 
-/// In-memory bounded, single-use QR device-link store with strict 90s TTL.
-/// Stores only SHA-256 digests of `poll_secret` and `approve_code`.
+/// In-memory bounded, single-use QR & short-code device-link store with strict 90s TTL.
+/// Stores only SHA-256 digests of `poll_secret`, `approve_code`, and normalized `pairing_code`.
 #[derive(Clone, Default)]
 pub struct DeviceLinkStore {
     links: Arc<Mutex<HashMap<String, PendingLink>>>,
+    code_rate_limits: Arc<Mutex<HashMap<Uuid, VecDeque<Instant>>>>,
 }
 
 impl DeviceLinkStore {
@@ -77,6 +128,30 @@ impl DeviceLinkStore {
     fn prune_expired(map: &mut HashMap<String, PendingLink>) {
         let now = Instant::now();
         map.retain(|_, entry| now.duration_since(entry.created_at) < LINK_TTL);
+    }
+
+    fn check_and_record_code_attempt(&self, user_id: Uuid) -> bool {
+        let Ok(mut limits) = self.code_rate_limits.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        limits.retain(|_, timestamps| {
+            while let Some(&front) = timestamps.front() {
+                if now.duration_since(front) >= CODE_RATE_LIMIT_WINDOW {
+                    timestamps.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !timestamps.is_empty()
+        });
+
+        let bucket = limits.entry(user_id).or_default();
+        if bucket.len() >= CODE_RATE_LIMIT_MAX_REQUESTS {
+            return false;
+        }
+        bucket.push_back(now);
+        true
     }
 
     fn create_link(&self) -> Result<DeviceLinkStartResponse, StatusCode> {
@@ -97,12 +172,24 @@ impl DeviceLinkStore {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
 
+        let (pairing_code, pairing_code_hash) = loop {
+            let (normalized, formatted) = generate_pairing_code();
+            let candidate_hash = hash_secret(&normalized);
+            let exists = map
+                .values()
+                .any(|entry| bool::from(entry.pairing_code_hash.ct_eq(&candidate_hash)));
+            if !exists {
+                break (formatted, candidate_hash);
+            }
+        };
+
         map.insert(
             link_id.clone(),
             PendingLink {
                 created_at: Instant::now(),
                 poll_secret_hash,
                 approve_code_hash,
+                pairing_code_hash,
                 verification_code: verification_code.clone(),
                 state: LinkState::Pending,
             },
@@ -112,6 +199,7 @@ impl DeviceLinkStore {
             link_id,
             poll_secret,
             approve_code,
+            pairing_code,
             verification_code,
             expires_in_secs: LINK_TTL.as_secs(),
         })
@@ -140,6 +228,29 @@ impl DeviceLinkStore {
         })
     }
 
+    fn inspect_by_code(&self, raw_code: &str) -> Option<DeviceLinkInspectResponse> {
+        let normalized = normalize_pairing_code(raw_code)?;
+        let candidate_hash = hash_secret(&normalized);
+        let mut map = self.links.lock().ok()?;
+        Self::prune_expired(&mut map);
+
+        // Scan all pending entries with constant-time equality without early exit.
+        let mut matched: Option<DeviceLinkInspectResponse> = None;
+        for entry in map.values() {
+            let is_hash_match = bool::from(candidate_hash.ct_eq(&entry.pairing_code_hash));
+            let is_pending = matches!(entry.state, LinkState::Pending);
+            let is_unexpired = entry.created_at.elapsed() < LINK_TTL;
+            if is_hash_match && is_pending && is_unexpired {
+                let remaining = LINK_TTL.saturating_sub(entry.created_at.elapsed());
+                matched = Some(DeviceLinkInspectResponse {
+                    verification_code: entry.verification_code.clone(),
+                    expires_in_secs: remaining.as_secs(),
+                });
+            }
+        }
+        matched
+    }
+
     fn approve_link(&self, link_id: &str, approve_code: &str, user_id: Uuid) -> bool {
         let candidate_hash = hash_secret(approve_code);
         let Ok(mut map) = self.links.lock() else {
@@ -162,6 +273,30 @@ impl DeviceLinkStore {
 
         entry.state = LinkState::Approved { user_id };
         true
+    }
+
+    fn approve_by_code(&self, raw_code: &str, user_id: Uuid) -> bool {
+        let Some(normalized) = normalize_pairing_code(raw_code) else {
+            return false;
+        };
+        let candidate_hash = hash_secret(&normalized);
+        let Ok(mut map) = self.links.lock() else {
+            return false;
+        };
+        Self::prune_expired(&mut map);
+
+        // Scan all pending entries with constant-time equality without early exit.
+        let mut approved = false;
+        for entry in map.values_mut() {
+            let is_hash_match = bool::from(candidate_hash.ct_eq(&entry.pairing_code_hash));
+            let is_pending = matches!(entry.state, LinkState::Pending);
+            let is_unexpired = entry.created_at.elapsed() < LINK_TTL;
+            if is_hash_match && is_pending && is_unexpired {
+                entry.state = LinkState::Approved { user_id };
+                approved = true;
+            }
+        }
+        approved
     }
 
     fn poll_link(&self, link_id: &str, poll_secret: &str) -> Option<Option<Uuid>> {
@@ -223,6 +358,48 @@ pub async fn link_approve(
     if state
         .device_links
         .approve_link(&payload.link_id, &payload.approve_code, user.user_id)
+    {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        json_error(StatusCode::BAD_REQUEST, INVALID_LINK_MESSAGE)
+    }
+}
+
+/// `POST /api/v1/auth/link/inspect-code` (requires `AuthenticatedUser`, rate-limited).
+pub async fn link_inspect_code(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Json(payload): Json<DeviceLinkCodeRequest>,
+) -> Response {
+    if !state
+        .device_links
+        .check_and_record_code_attempt(user.user_id)
+    {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, RATE_LIMIT_MESSAGE);
+    }
+
+    match state.device_links.inspect_by_code(&payload.pairing_code) {
+        Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        None => json_error(StatusCode::BAD_REQUEST, INVALID_LINK_MESSAGE),
+    }
+}
+
+/// `POST /api/v1/auth/link/approve-code` (requires `AuthenticatedUser`, rate-limited).
+pub async fn link_approve_code(
+    user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Json(payload): Json<DeviceLinkCodeRequest>,
+) -> Response {
+    if !state
+        .device_links
+        .check_and_record_code_attempt(user.user_id)
+    {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, RATE_LIMIT_MESSAGE);
+    }
+
+    if state
+        .device_links
+        .approve_by_code(&payload.pairing_code, user.user_id)
     {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -315,7 +492,7 @@ pub async fn link_poll(
 
 #[cfg(test)]
 mod tests {
-    use super::DeviceLinkStore;
+    use super::{normalize_pairing_code, DeviceLinkStore, CODE_RATE_LIMIT_MAX_REQUESTS};
     use uuid::Uuid;
 
     #[test]
@@ -329,6 +506,56 @@ mod tests {
             .bytes()
             .enumerate()
             .all(|(i, b)| i == 3 || b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn pairing_code_uses_unambiguous_alphabet_and_normalizes_input() {
+        let store = DeviceLinkStore::new();
+        let created = store.create_link().expect("create link");
+        assert_eq!(created.pairing_code.len(), 9);
+        assert_eq!(created.pairing_code.as_bytes()[4], b'-');
+
+        let normalized = normalize_pairing_code(&created.pairing_code).expect("normalize valid");
+        assert_eq!(normalized.len(), 8);
+        assert_eq!(
+            normalize_pairing_code(&format!("  {}  ", normalized.to_ascii_lowercase())),
+            Some(normalized)
+        );
+        // Reject ambiguous / invalid characters and wrong length.
+        assert!(normalize_pairing_code("01IL-OU23").is_none());
+        assert!(normalize_pairing_code("2345-678").is_none());
+        assert!(normalize_pairing_code("2345-6789A").is_none());
+    }
+
+    #[test]
+    fn inspect_and_approve_by_code_are_single_use_and_rate_limited() {
+        let store = DeviceLinkStore::new();
+        let user_id = Uuid::new_v4();
+        let created = store.create_link().expect("create link");
+        let lower_no_hyphen = created.pairing_code.replace('-', "").to_ascii_lowercase();
+
+        assert!(store.inspect_by_code("2222-2222").is_none());
+        assert!(!store.approve_by_code("2222-2222", user_id));
+
+        let inspected = store
+            .inspect_by_code(&lower_no_hyphen)
+            .expect("inspect valid pairing code");
+        assert_eq!(inspected.verification_code, created.verification_code);
+
+        assert!(store.approve_by_code(&lower_no_hyphen, user_id));
+        assert!(store.inspect_by_code(&created.pairing_code).is_none());
+        assert!(!store.approve_by_code(&created.pairing_code, user_id));
+
+        assert_eq!(
+            store.poll_link(&created.link_id, &created.poll_secret),
+            Some(Some(user_id))
+        );
+
+        let limited_user = Uuid::new_v4();
+        for _ in 0..CODE_RATE_LIMIT_MAX_REQUESTS {
+            assert!(store.check_and_record_code_attempt(limited_user));
+        }
+        assert!(!store.check_and_record_code_attempt(limited_user));
     }
 
     #[test]

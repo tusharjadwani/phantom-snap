@@ -31,19 +31,23 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
   const [loading, setLoading] = useState(true);
   const [expired, setExpired] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedPairing, setCopiedPairing] = useState(false);
+  const [copiedFull, setCopiedFull] = useState(false);
 
   const onLinkedRef = useRef(onLinked);
   onLinkedRef.current = onLinked;
 
   const sessionCounterRef = useRef(0);
+  const pollInFlightRef = useRef(false);
 
   const startNewLink = useCallback(async () => {
     const currentSession = ++sessionCounterRef.current;
+    pollInFlightRef.current = false;
     setLoading(true);
     setError(null);
     setExpired(false);
-    setCopied(false);
+    setCopiedPairing(false);
+    setCopiedFull(false);
     setLink(null);
 
     try {
@@ -69,6 +73,7 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
     void startNewLink();
     return () => {
       sessionCounterRef.current += 1;
+      pollInFlightRef.current = false;
       setLink(null);
     };
   }, [startNewLink]);
@@ -103,10 +108,11 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
     const { link_id: linkId, poll_secret: pollSecret } = link;
 
     const pollId = window.setInterval(() => {
+      if (cancelled || pollInFlightRef.current) {
+        return;
+      }
+      pollInFlightRef.current = true;
       void (async () => {
-        if (cancelled) {
-          return;
-        }
         try {
           const result = await pollDeviceLink(linkId, pollSecret);
           if (cancelled) {
@@ -132,26 +138,42 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
             setRemainingSecs(0);
             setError("Link code expired. Refresh to generate a new code.");
           }
+        } finally {
+          pollInFlightRef.current = false;
         }
       })();
     }, POLL_INTERVAL_MS);
 
     return () => {
       cancelled = true;
+      pollInFlightRef.current = false;
       window.clearInterval(pollId);
     };
   }, [link, expired]);
 
   const qrPayload = link ? encodeLinkPayload(link.link_id, link.approve_code) : null;
 
-  async function handleCopyCode() {
+  async function handleCopyPairingCode() {
+    if (!link?.pairing_code) {
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(link.pairing_code);
+      setCopiedPairing(true);
+      window.setTimeout(() => setCopiedPairing(false), 2_000);
+    } catch {
+      setError("Could not copy automatically. Please copy the code manually.");
+    }
+  }
+
+  async function handleCopyFullCode() {
     if (!qrPayload) {
       return;
     }
     try {
       await navigator.clipboard.writeText(qrPayload);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 2_000);
+      setCopiedFull(true);
+      window.setTimeout(() => setCopiedFull(false), 2_000);
     } catch {
       setError("Could not copy automatically. Please copy the code manually.");
     }
@@ -160,9 +182,9 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
   return (
     <div className="device-link-panel">
       <p className="field-hint">
-        Open PhantomSnap on your signed-in phone, go to{" "}
-        <strong>Devices &amp; Passkeys</strong>, and scan this QR code or paste
-        the link code.
+        Open PhantomSnap on any signed-in device, go to{" "}
+        <strong>Devices &amp; Passkeys</strong>, and scan this QR code or type
+        the 8-character pairing code below.
       </p>
 
       {loading && <p className="panel-subtitle">Generating secure link code…</p>}
@@ -170,26 +192,35 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
       {link && qrPayload && !expired && (
         <div className="qr-section">
           <div className="qr-frame">
-            <QrCodeSvg value={qrPayload} label="Scan to link this browser" />
+            <QrCodeSvg value={qrPayload} label="Scan to link this device" />
           </div>
 
           <div className="verification-box">
-            <span className="meta-label">Verification Code</span>
+            <span className="meta-label">
+              Pairing Code (type on your signed-in device)
+            </span>
+            <strong className="pairing-code-value" aria-label="Pairing code">
+              {link.pairing_code}
+            </strong>
+          </div>
+
+          <div className="verification-box">
+            <span className="meta-label">
+              Verification Code (confirm both screens match)
+            </span>
             <strong className="verification-code" aria-label="Verification code">
               {link.verification_code}
             </strong>
-            <span className="field-hint">
-              Expires in {remainingSecs}s
-            </span>
+            <span className="field-hint">Expires in {remainingSecs}s</span>
           </div>
 
           <div className="button-row">
             <button
               type="button"
               className="secondary-button"
-              onClick={() => void handleCopyCode()}
+              onClick={() => void handleCopyPairingCode()}
             >
-              {copied ? "Copied!" : "Copy Link Code"}
+              {copiedPairing ? "Copied!" : "Copy Pairing Code"}
             </button>
             <button
               type="button"
@@ -199,6 +230,14 @@ export function DeviceLinkPanel({ onLinked }: DeviceLinkPanelProps) {
               Refresh Code
             </button>
           </div>
+
+          <button
+            type="button"
+            className="ghost-button"
+            onClick={() => void handleCopyFullCode()}
+          >
+            {copiedFull ? "Full Link Code Copied!" : "Copy Full Link Code"}
+          </button>
         </div>
       )}
 

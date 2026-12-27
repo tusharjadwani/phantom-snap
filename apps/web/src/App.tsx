@@ -8,7 +8,14 @@ import {
   type LockedVaultInfo,
   type UnlockedVaultInfo,
 } from "./features/auth/AuthPanel";
-import { DevicesAndPasskeysPanel } from "./features/auth/DevicesAndPasskeysPanel";
+import {
+  DevicesAndPasskeysPanel,
+  type AuthMethod,
+} from "./features/auth/DevicesAndPasskeysPanel";
+import {
+  detectDefaultDeviceLabel,
+  isInvalidStateError,
+} from "./features/auth/deviceLabel";
 import {
   abortPendingWebAuthn,
   createPasskeyCredential,
@@ -18,6 +25,8 @@ import {
   type WebAuthnDiagnostics,
 } from "./features/auth/webauthn";
 import {
+  addPasskeyFinish,
+  addPasskeyStart,
   ApiError,
   getMe,
   loginFinish,
@@ -145,6 +154,15 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
   const [diagnostics, setDiagnostics] = useState<WebAuthnDiagnostics>(
     INITIAL_WEBAUTHN_DIAGNOSTICS,
   );
+  const [authMethod, setAuthMethod] = useState<AuthMethod>("session");
+  const [showPasskeyPrompt, setShowPasskeyPrompt] = useState(false);
+  const [promptLabel, setPromptLabel] = useState(() =>
+    detectDefaultDeviceLabel(),
+  );
+  const [promptBusy, setPromptBusy] = useState(false);
+  const [promptError, setPromptError] = useState<string | null>(null);
+  const [promptNotice, setPromptNotice] = useState<string | null>(null);
+  const [passkeyRefreshKey, setPasskeyRefreshKey] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -340,6 +358,8 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           challenge.challenge_id,
           ceremony.credential,
         );
+        setAuthMethod("passkey");
+        setShowPasskeyPrompt(false);
         const transferredPrf = prfBytes;
         prfBytes = null;
         await unlockWithPrfOrTransition(
@@ -376,6 +396,8 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           challenge.challenge_id,
           ceremony.credential,
         );
+        setAuthMethod("passkey");
+        setShowPasskeyPrompt(false);
         const transferredPrf = prfBytes;
         prfBytes = null;
         await unlockWithPrfOrTransition(
@@ -447,6 +469,8 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         challenge.challenge_id,
         ceremony.credential,
       );
+      setAuthMethod("passkey");
+      setShowPasskeyPrompt(false);
       const transferredPrf = prfBytes;
       prfBytes = null;
       await unlockWithPrfOrTransition(
@@ -540,12 +564,63 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         // Proceed with server-side logout even if worker lock fails.
       }
       await logout();
+      setAuthMethod("session");
+      setShowPasskeyPrompt(false);
+      setPromptError(null);
+      setPromptNotice(null);
       setAuthState({ kind: "signedOut" });
     } catch (error: unknown) {
       setAuthError(getErrorMessage(error, "Failed to log out."));
     } finally {
       setAuthBusy(false);
       setAuthBusyStep(null);
+    }
+  }
+
+  async function handleSavePromptPasskey() {
+    if (promptBusy) {
+      return;
+    }
+
+    const trimmedLabel = promptLabel.trim();
+    if (!trimmedLabel) {
+      setPromptError("Please enter a label for this device.");
+      return;
+    }
+
+    setPromptBusy(true);
+    setPromptError(null);
+    setPromptNotice(null);
+
+    let prfBytes: Uint8Array | null = null;
+
+    try {
+      const challenge = await addPasskeyStart(trimmedLabel);
+      const ceremony = await createPasskeyCredential(challenge.publicKey);
+      prfBytes = ceremony.prfBytes;
+
+      const created = await addPasskeyFinish(
+        challenge.challenge_id,
+        ceremony.credential,
+      );
+      setShowPasskeyPrompt(false);
+      setAuthMethod("passkey");
+      setPasskeyRefreshKey((prev) => prev + 1);
+      setPromptNotice(`Passkey "${created.label}" saved for this device.`);
+    } catch (err: unknown) {
+      if (isInvalidStateError(err)) {
+        setShowPasskeyPrompt(false);
+        setPromptNotice("A passkey for this browser is already saved.");
+      } else {
+        setPromptError(
+          getErrorMessage(err, "Failed to save passkey for this device."),
+        );
+      }
+    } finally {
+      if (prfBytes) {
+        prfBytes.fill(0);
+      }
+      setPromptBusy(false);
     }
   }
 
@@ -608,17 +683,90 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
             void (async () => {
               const vault = await refreshLockedVaultInfo(user);
               setAuthError(null);
+              setAuthMethod("device-link");
+              setPromptLabel(detectDefaultDeviceLabel());
+              setPromptError(null);
+              setPromptNotice(null);
+              setShowPasskeyPrompt(true);
               setAuthState({
                 kind: "locked",
                 user,
                 vault,
                 notice:
-                  "Device linked. Add a passkey for this browser below or unlock your local vault.",
+                  "Device linked. Save a passkey for this browser or unlock your local vault.",
               });
             })();
           }}
         />
       )}
+
+      {(authState.kind === "locked" || authState.kind === "unlocked") &&
+        promptNotice && (
+          <p className="api-status api-status-ok" role="status">
+            {promptNotice}
+          </p>
+        )}
+
+      {(authState.kind === "locked" || authState.kind === "unlocked") &&
+        showPasskeyPrompt && (
+          <section
+            className="panel prompt-panel"
+            aria-label="Save a passkey for this device"
+          >
+            <div className="panel-header">
+              <div>
+                <h2 className="panel-title">Save a Passkey for This Device?</h2>
+                <p className="panel-subtitle">
+                  Sign in faster next time without linking another device.
+                </p>
+              </div>
+            </div>
+
+            <div className="auth-form">
+              <label className="field-label" htmlFor="prompt-passkey-label">
+                Device Label
+              </label>
+              <input
+                id="prompt-passkey-label"
+                type="text"
+                className="text-input"
+                maxLength={48}
+                value={promptLabel}
+                onChange={(event) => setPromptLabel(event.target.value)}
+                disabled={promptBusy}
+                required
+              />
+            </div>
+
+            {promptError && (
+              <p className="form-error" role="alert">
+                {promptError}
+              </p>
+            )}
+
+            <div className="button-row">
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => void handleSavePromptPasskey()}
+                disabled={promptBusy || promptLabel.trim().length === 0}
+              >
+                {promptBusy ? "Saving Passkey…" : "Yes, Save Passkey"}
+              </button>
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => {
+                  setShowPasskeyPrompt(false);
+                  setPromptError(null);
+                }}
+                disabled={promptBusy}
+              >
+                Not Now
+              </button>
+            </div>
+          </section>
+        )}
 
       {authState.kind === "locked" && (
         <>
@@ -634,7 +782,10 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
             onUnlockWithPin={handleUnlockWithPin}
             onLogout={handleLogout}
           />
-          <DevicesAndPasskeysPanel />
+          <DevicesAndPasskeysPanel
+            authMethod={authMethod}
+            refreshKey={passkeyRefreshKey}
+          />
         </>
       )}
 
@@ -648,7 +799,10 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
             onLockVault={handleLockVault}
             onLogout={handleLogout}
           />
-          <DevicesAndPasskeysPanel />
+          <DevicesAndPasskeysPanel
+            authMethod={authMethod}
+            refreshKey={passkeyRefreshKey}
+          />
         </>
       )}
 
