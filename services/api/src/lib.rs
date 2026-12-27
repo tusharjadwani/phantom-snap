@@ -1,5 +1,7 @@
+pub mod auth;
 pub mod db;
 
+use auth::{auth_router, AuthConfig, ChallengeStore};
 use axum::extract::State;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::routing::get;
@@ -18,6 +20,8 @@ pub const DEFAULT_PORT: u16 = 8080;
 #[derive(Clone)]
 pub struct AppState {
     pub db: Option<PgPool>,
+    pub auth: Option<AuthConfig>,
+    pub challenges: ChallengeStore,
 }
 
 /// Resolves the single allowed browser origin from `ALLOWED_ORIGIN`.
@@ -42,11 +46,20 @@ pub fn resolve_port() -> Result<u16, String> {
 
 /// Builds the Axum router without a database pool for isolated unit tests.
 pub fn build_router(allowed_origin: &str) -> Result<Router, String> {
-    build_router_with_db(allowed_origin, None)
+    build_router_with_auth(allowed_origin, None, None)
 }
 
 /// Builds the Axum router with strict single-origin CORS, HTTP tracing, and optional DB state.
 pub fn build_router_with_db(allowed_origin: &str, db: Option<PgPool>) -> Result<Router, String> {
+    build_router_with_auth(allowed_origin, db, None)
+}
+
+/// Builds the Axum router with optional DB and WebAuthn authentication routes.
+pub fn build_router_with_auth(
+    allowed_origin: &str,
+    db: Option<PgPool>,
+    auth: Option<AuthConfig>,
+) -> Result<Router, String> {
     let origin = allowed_origin.trim();
     if origin.is_empty() {
         return Err("ALLOWED_ORIGIN must not be empty".to_string());
@@ -58,6 +71,7 @@ pub fn build_router_with_db(allowed_origin: &str, db: Option<PgPool>) -> Result<
     let origin_value = HeaderValue::from_str(origin)
         .map_err(|err| format!("invalid ALLOWED_ORIGIN header value: {err}"))?;
 
+    // Authentication uses HttpOnly cookies exclusively; Authorization headers are not allowed.
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list([origin_value]))
         .allow_credentials(true)
@@ -68,13 +82,24 @@ pub fn build_router_with_db(allowed_origin: &str, db: Option<PgPool>) -> Result<
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT]);
+        .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
-    let state = AppState { db };
+    let mount_auth = db.is_some() && auth.is_some();
+    let state = AppState {
+        db,
+        auth,
+        challenges: ChallengeStore::new(),
+    };
 
-    Ok(Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
+        .route("/readyz", get(readyz));
+
+    if mount_auth {
+        router = router.nest("/api/v1/auth", auth_router());
+    }
+
+    Ok(router
         .with_state(state)
         .layer(TraceLayer::new_for_http())
         .layer(cors))
