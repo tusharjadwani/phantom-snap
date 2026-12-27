@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createVaultEngine,
   type VaultMetaRecord,
@@ -33,7 +33,23 @@ function createMemoryVaultStore(): {
 }
 
 describe("sealed vault engine", () => {
-  it("initializes with WebAuthn PRF using a non-extractable wrapping key, zeroizes input, and rejects wrong PRF", async () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("initializes with WebAuthn PRF using an in-memory non-extractable key, never persists wrappingKey, zeroizes input, and rejects wrong PRF", async () => {
+    const derivedKeys: CryptoKey[] = [];
+    const originalDeriveKey = globalThis.crypto.subtle.deriveKey.bind(
+      globalThis.crypto.subtle,
+    );
+    vi.spyOn(globalThis.crypto.subtle, "deriveKey").mockImplementation(
+      async (...args) => {
+        const key = await originalDeriveKey(...args);
+        derivedKeys.push(key);
+        return key;
+      },
+    );
+
     const { store, metas, states } = createMemoryVaultStore();
     const vault = createVaultEngine(store);
     const userId = "user-prf-1";
@@ -55,11 +71,21 @@ describe("sealed vault engine", () => {
     // Caller PRF bytes must be zeroized immediately after import.
     expect(Array.from(prfBytes).every((byte) => byte === 0)).toBe(true);
 
-    // Wrapping key persisted in vault_meta MUST be non-extractable.
+    // Active derived wrapping key MUST be non-extractable in worker RAM.
+    expect(derivedKeys).toHaveLength(1);
+    expect(derivedKeys[0].extractable).toBe(false);
+
+    // Persisted vault_meta MUST contain ONLY non-secret KDF metadata (no wrappingKey).
     const meta = metas.get(userId);
     expect(meta).toBeDefined();
     expect(meta!.kdf).toBe("webauthn-prf");
-    expect(meta!.wrappingKey.extractable).toBe(false);
+    expect("wrappingKey" in (meta as unknown as Record<string, unknown>)).toBe(false);
+    expect(Object.keys(meta!).sort()).toEqual([
+      "createdAt",
+      "kdf",
+      "salt",
+      "userId",
+    ]);
 
     // Canary stored in vault_state must be encrypted (not plaintext magic string).
     const canaryRecord = states.get(`${userId}:canary`);
@@ -112,9 +138,28 @@ describe("sealed vault engine", () => {
       deviceId: created.deviceId,
       kdf: "webauthn-prf",
     });
+
+    // A failed unlock attempt for another user must clear the earlier unlocked session.
+    await expect(
+      vault.unlockVault({ userId: "", prfBytes: new Uint8Array(32).fill(0x11) }),
+    ).rejects.toThrow("userId is required");
+    expect((await vault.getVaultStatus(userId)).unlocked).toBe(false);
+    await expect(vault.readState("mls_state")).rejects.toThrow("Vault is locked");
   });
 
-  it("initializes with Local Vault PIN fallback using a non-extractable key and rejects wrong PINs", async () => {
+  it("initializes with Local Vault PIN fallback using an in-memory non-extractable key and rejects wrong PINs", async () => {
+    const derivedKeys: CryptoKey[] = [];
+    const originalDeriveKey = globalThis.crypto.subtle.deriveKey.bind(
+      globalThis.crypto.subtle,
+    );
+    vi.spyOn(globalThis.crypto.subtle, "deriveKey").mockImplementation(
+      async (...args) => {
+        const key = await originalDeriveKey(...args);
+        derivedKeys.push(key);
+        return key;
+      },
+    );
+
     const { store, metas } = createMemoryVaultStore();
     const vault = createVaultEngine(store);
     const userId = "user-pin-1";
@@ -126,8 +171,19 @@ describe("sealed vault engine", () => {
     const created = await vault.unlockVault({ userId, pin: "correct-vault-pin" });
     expect(created.kdf).toBe("pin-pbkdf2-sha256");
 
+    expect(derivedKeys).toHaveLength(1);
+    expect(derivedKeys[0].extractable).toBe(false);
+
     const meta = metas.get(userId);
-    expect(meta?.wrappingKey.extractable).toBe(false);
+    expect(meta).toBeDefined();
+    expect("wrappingKey" in (meta as unknown as Record<string, unknown>)).toBe(false);
+    expect(Object.keys(meta!).sort()).toEqual([
+      "createdAt",
+      "iterations",
+      "kdf",
+      "salt",
+      "userId",
+    ]);
     expect(meta?.iterations).toBe(600_000);
 
     vault.lockVault();

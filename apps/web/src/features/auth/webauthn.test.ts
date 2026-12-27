@@ -180,5 +180,15 @@ describe("webauthn helpers", () => {
     expect(result.credential.response.userHandle).toBe(
       base64UrlEncode(new Uint8Array([27, 28])),
     );
+
+    const emptyHandleCredential = {
+      ...fakeCredential,
+      response: {
+        ...(fakeCredential.response as AuthenticatorAssertionResponse),
+        userHandle: new ArrayBuffer(0),
+      },
+    } as unknown as PublicKeyCredential;
+    const emptyHandleResult = serializeAuthenticationCredential(emptyHandleCredential);
+    expect(emptyHandleResult.credential.response.userHandle).toBeNull();
   });
 });

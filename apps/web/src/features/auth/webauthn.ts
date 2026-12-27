@@ -288,9 +288,10 @@ export function serializeAuthenticationCredential(
         authenticatorData: base64UrlEncode(response.authenticatorData),
         clientDataJSON: base64UrlEncode(response.clientDataJSON),
         signature: base64UrlEncode(response.signature),
-        userHandle: response.userHandle
-          ? base64UrlEncode(response.userHandle)
-          : null,
+        userHandle:
+          response.userHandle && response.userHandle.byteLength > 0
+            ? base64UrlEncode(response.userHandle)
+            : null,
       },
       // NEVER transmit PRF output or extension data to the server.
       extensions: {},

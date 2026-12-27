@@ -5,7 +5,6 @@ export interface VaultMetaRecord {
   kdf: VaultKdf;
   salt: Uint8Array<ArrayBuffer>;
   iterations?: number;
-  wrappingKey: CryptoKey;
   createdAt: string;
 }
 
@@ -249,6 +248,29 @@ function idbRequestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+function putAndWaitForCommit(
+  tx: IDBTransaction,
+  invoke: () => IDBRequest<IDBValidKey>,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let requestError: DOMException | null = null;
+    tx.oncomplete = () => resolve();
+    tx.onerror = () =>
+      reject(
+        tx.error ?? requestError ?? new Error("IndexedDB transaction failed"),
+      );
+    tx.onabort = () =>
+      reject(
+        tx.error ?? requestError ?? new Error("IndexedDB transaction aborted"),
+      );
+
+    const request = invoke();
+    request.onerror = () => {
+      requestError = request.error;
+    };
+  });
+}
+
 export function createIndexedDbVaultStore(): VaultStore {
   let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -272,7 +294,7 @@ export function createIndexedDbVaultStore(): VaultStore {
       const db = await getDb();
       const tx = db.transaction(STORE_META, "readwrite");
       const store = tx.objectStore(STORE_META);
-      await idbRequestToPromise(store.put(record));
+      await putAndWaitForCommit(tx, () => store.put(record));
     },
     async getState(stateKey: string): Promise<VaultStateRecord | undefined> {
       const db = await getDb();
@@ -286,7 +308,7 @@ export function createIndexedDbVaultStore(): VaultStore {
       const db = await getDb();
       const tx = db.transaction(STORE_STATE, "readwrite");
       const store = tx.objectStore(STORE_STATE);
-      await idbRequestToPromise(store.put(record, stateKey));
+      await putAndWaitForCommit(tx, () => store.put(record, stateKey));
     },
   };
 }
@@ -352,6 +374,10 @@ export function createVaultEngine(store: VaultStore): VaultEngine {
     },
 
     async unlockVault(input: UnlockVaultInput): Promise<UnlockVaultResult> {
+      // Clear any previous in-memory session immediately so a failed unlock
+      // attempt cannot leave another user's vault unlocked.
+      unlockedSession = null;
+
       const userId = input.userId.trim();
       if (!userId) {
         input.prfBytes?.fill(0);
@@ -407,7 +433,6 @@ export function createVaultEngine(store: VaultStore): VaultEngine {
           kdf: requestedKdf,
           salt,
           ...(iterations !== undefined ? { iterations } : {}),
-          wrappingKey,
           createdAt: canaryPayload.createdAt,
         };
 

@@ -102,11 +102,23 @@ function buildProxyErrorResponse(status: number, message: string): Response {
     headers: {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
 
 export async function onRequest(context: EventContext<PagesEnv>): Promise<Response> {
+  const requestUrl = new URL(context.request.url);
+  const originHeader = context.request.headers.get("origin");
+  const secFetchSite = context.request.headers.get("sec-fetch-site");
+
+  if (
+    (originHeader !== null && originHeader !== requestUrl.origin) ||
+    secFetchSite?.trim().toLowerCase() === "cross-site"
+  ) {
+    return buildProxyErrorResponse(403, "Cross-origin API requests are forbidden");
+  }
+
   let upstreamOrigin: string;
   try {
     upstreamOrigin = resolveUpstreamOrigin(context.env.API_ORIGIN);
@@ -114,7 +126,6 @@ export async function onRequest(context: EventContext<PagesEnv>): Promise<Respon
     return buildProxyErrorResponse(502, "Invalid upstream API configuration");
   }
 
-  const requestUrl = new URL(context.request.url);
   if (requestUrl.pathname !== "/api" && !requestUrl.pathname.startsWith("/api/")) {
     return buildProxyErrorResponse(404, "Not found");
   }
@@ -152,6 +163,7 @@ export async function onRequest(context: EventContext<PagesEnv>): Promise<Respon
   }
 
   responseHeaders.set("Cache-Control", "no-store");
+  responseHeaders.set("X-Content-Type-Options", "nosniff");
 
   return new Response(upstreamResponse.body, {
     status: upstreamResponse.status,
