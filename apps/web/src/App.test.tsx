@@ -10,7 +10,7 @@ function createMockWorkerClient(
     ping: vi.fn().mockResolvedValue({
       id: 1,
       type: "pong",
-      version: "0.1.0-scaffold",
+      version: "0.2.0-openmls",
     }),
     getVaultStatus: vi.fn().mockResolvedValue({
       id: 2,
@@ -25,11 +25,36 @@ function createMockWorkerClient(
       type: "vaultUnlocked",
       unlocked: true,
       deviceId: "device-uuid-1234",
-      kdf: "pin-pbkdf2-sha256",
+      kdf: "pin-argon2id-wasm",
     }),
     lockVault: vi.fn().mockResolvedValue({
       id: 4,
       type: "vaultLocked",
+    }),
+    getDevicePublicKeys: vi.fn().mockResolvedValue({
+      id: 5,
+      type: "devicePublicKeys",
+      deviceId: "device-uuid-1234",
+      identityPubKeyB64: "AAAA",
+      signaturePubKeyB64: "BBBB",
+    }),
+    generateKeyPackages: vi.fn().mockResolvedValue({
+      id: 6,
+      type: "keyPackagesGenerated",
+      keyPackagesB64: ["CCCC"],
+    }),
+    encryptMedia: vi.fn().mockResolvedValue({
+      id: 7,
+      type: "mediaEncrypted",
+      ciphertext: new Uint8Array([1]),
+      key: new Uint8Array(32),
+      iv: new Uint8Array(12),
+      sha256: new Uint8Array(32),
+    }),
+    decryptMedia: vi.fn().mockResolvedValue({
+      id: 8,
+      type: "mediaDecrypted",
+      plaintext: new Uint8Array([1]),
     }),
     terminate: vi.fn(),
     ...overrides,
@@ -66,7 +91,7 @@ describe("App", () => {
       screen.getByRole("heading", { name: "PhantomSnap" }),
     ).toBeDefined();
     expect(screen.getByText("Isolated")).toBeDefined();
-    expect(await screen.findByText("Ready (0.1.0-scaffold)")).toBeDefined();
+    expect(await screen.findByText("Ready (0.2.0-openmls)")).toBeDefined();
     expect(
       await screen.findByRole("button", { name: "Sign In with Passkey" }),
     ).toBeDefined();
@@ -197,7 +222,7 @@ describe("App", () => {
     render(<App workerClientFactory={() => mockClient} />);
 
     expect(screen.getByText("Not isolated")).toBeDefined();
-    expect(await screen.findByText("Ready (0.1.0-scaffold)")).toBeDefined();
+    expect(await screen.findByText("Ready (0.2.0-openmls)")).toBeDefined();
   });
 
   it("restores signed-in session into locked vault view, unlocks with Local Vault PIN, locks, and logs out", async () => {
@@ -314,7 +339,7 @@ describe("App", () => {
       />,
     );
 
-    await screen.findByText("Ready (0.1.0-scaffold)");
+    await screen.findByText("Ready (0.2.0-openmls)");
     fireEvent.click(screen.getByRole("button", { name: "Check API Health" }));
 
     expect(
@@ -358,7 +383,7 @@ describe("App", () => {
       />,
     );
 
-    await screen.findByText("Ready (0.1.0-scaffold)");
+    await screen.findByText("Ready (0.2.0-openmls)");
     fireEvent.click(screen.getByRole("button", { name: "Check API Health" }));
 
     expect(await screen.findByRole("alert")).toBeDefined();

@@ -201,4 +201,104 @@ describe("sealed vault engine", () => {
     expect(reopened.deviceId).toBe(created.deviceId);
     expect(reopened.kdf).toBe("pin-pbkdf2-sha256");
   });
+
+  it("initializes new PIN vaults with pin-argon2id-wasm when adapter is provided, zeroizes derived bytes, rejects wrong PIN, and keeps legacy pin-pbkdf2-sha256 vaults unlockable", async () => {
+    const importedKeys: CryptoKey[] = [];
+    const originalImportKey = globalThis.crypto.subtle.importKey.bind(
+      globalThis.crypto.subtle,
+    );
+    vi.spyOn(globalThis.crypto.subtle, "importKey").mockImplementation(
+      async (...args) => {
+        const key = await originalImportKey(...(args as Parameters<typeof originalImportKey>));
+        if (args[0] === "raw" && typeof args[2] === "object" && args[2] !== null && "name" in args[2] && args[2].name === "AES-GCM") {
+          importedKeys.push(key);
+        }
+        return key;
+      },
+    );
+
+    const lastDerivedRef: { bytes: Uint8Array | null } = { bytes: null };
+    const argon2idAdapter = vi.fn(async (password: Uint8Array, salt: Uint8Array) => {
+      const material = new Uint8Array(password.byteLength + salt.byteLength);
+      material.set(password, 0);
+      material.set(salt, password.byteLength);
+      const digest = await globalThis.crypto.subtle.digest("SHA-256", material);
+      const out = new Uint8Array(digest);
+      lastDerivedRef.bytes = out;
+      return out;
+    });
+
+    const { store, metas } = createMemoryVaultStore();
+    const vault = createVaultEngine(store, { deriveArgon2idKey: argon2idAdapter });
+    const userId = "user-argon2-1";
+
+    await expect(
+      vault.unlockVault({ userId, pin: "short" }),
+    ).rejects.toThrow("at least 8 characters");
+
+    const created = await vault.unlockVault({
+      userId,
+      pin: "correct-argon2-pin",
+    });
+    expect(created.kdf).toBe("pin-argon2id-wasm");
+    expect(argon2idAdapter).toHaveBeenCalledTimes(1);
+
+    // Raw derived bytes MUST be zeroized immediately after import.
+    expect(lastDerivedRef.bytes).not.toBeNull();
+    expect(Array.from(lastDerivedRef.bytes!).every((b) => b === 0)).toBe(true);
+
+    // Imported AES-256-GCM wrapping key MUST be non-extractable.
+    expect(importedKeys).toHaveLength(1);
+    expect(importedKeys[0].extractable).toBe(false);
+
+    // Meta contains no raw key and no PBKDF2 iterations field.
+    const meta = metas.get(userId);
+    expect(meta?.kdf).toBe("pin-argon2id-wasm");
+    expect(meta?.iterations).toBeUndefined();
+
+    vault.lockVault();
+
+    await expect(
+      vault.unlockVault({ userId, pin: "wrong-argon2-pin!!" }),
+    ).rejects.toThrow("Incorrect Local Vault PIN");
+
+    // Mode mismatch rejected without altering vault.
+    await expect(
+      vault.unlockVault({ userId, prfBytes: new Uint8Array(32).fill(0x22) }),
+    ).rejects.toThrow("Local Vault PIN");
+
+    const reopened = await vault.unlockVault({
+      userId,
+      pin: "correct-argon2-pin",
+    });
+    expect(reopened).toEqual({
+      unlocked: true,
+      deviceId: created.deviceId,
+      kdf: "pin-argon2id-wasm",
+    });
+
+    // Legacy PBKDF2-SHA256 vault created without adapter must still unlock with
+    // the Argon2id-enabled vault engine.
+    const legacyStore = createMemoryVaultStore();
+    const legacyUserId = "user-legacy-pbkdf2";
+    const legacyEngine = createVaultEngine(legacyStore.store);
+    const legacyCreated = await legacyEngine.unlockVault({
+      userId: legacyUserId,
+      pin: "legacy-pin-secret",
+    });
+    expect(legacyCreated.kdf).toBe("pin-pbkdf2-sha256");
+
+    const upgradedEngine = createVaultEngine(legacyStore.store, {
+      deriveArgon2idKey: argon2idAdapter,
+    });
+    const legacyReopened = await upgradedEngine.unlockVault({
+      userId: legacyUserId,
+      pin: "legacy-pin-secret",
+    });
+    expect(legacyReopened).toEqual({
+      unlocked: true,
+      deviceId: legacyCreated.deviceId,
+      kdf: "pin-pbkdf2-sha256",
+    });
+  });
 });

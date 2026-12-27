@@ -1,4 +1,16 @@
-export type VaultKdf = "webauthn-prf" | "pin-pbkdf2-sha256";
+export type VaultKdf =
+  | "webauthn-prf"
+  | "pin-argon2id-wasm"
+  | "pin-pbkdf2-sha256";
+
+export type Argon2idKdfAdapter = (
+  password: Uint8Array,
+  salt: Uint8Array,
+) => Promise<Uint8Array>;
+
+export interface VaultEngineOptions {
+  deriveArgon2idKey?: Argon2idKdfAdapter;
+}
 
 export interface VaultMetaRecord {
   userId: string;
@@ -167,6 +179,46 @@ async function derivePinWrappingKey(
   }
 }
 
+async function derivePinArgon2idWrappingKey(
+  pin: string,
+  salt: Uint8Array<ArrayBuffer>,
+  deriveArgon2idKey: Argon2idKdfAdapter,
+): Promise<CryptoKey> {
+  if (pin.length < MIN_PIN_LENGTH) {
+    throw new Error(`Local Vault PIN must be at least ${MIN_PIN_LENGTH} characters`);
+  }
+
+  const cryptoApi = getCrypto();
+  const pinBytes = toStandaloneBytes(new TextEncoder().encode(pin));
+  let rawDerived: Uint8Array | null = null;
+  let keyCopy: Uint8Array<ArrayBuffer> | null = null;
+
+  try {
+    rawDerived = await deriveArgon2idKey(pinBytes, salt);
+    if (rawDerived.byteLength !== PRF_KEY_BYTES) {
+      throw new Error(
+        `Expected ${PRF_KEY_BYTES}-byte Argon2id derived key, got ${rawDerived.byteLength}`,
+      );
+    }
+
+    keyCopy = toStandaloneBytes(rawDerived);
+    return await cryptoApi.subtle.importKey(
+      "raw",
+      keyCopy,
+      {
+        name: "AES-GCM",
+        length: 256,
+      },
+      false,
+      ["encrypt", "decrypt"],
+    );
+  } finally {
+    pinBytes.fill(0);
+    rawDerived?.fill(0);
+    keyCopy?.fill(0);
+  }
+}
+
 async function encryptRecord(
   wrappingKey: CryptoKey,
   plaintext: Uint8Array,
@@ -328,7 +380,14 @@ interface UnlockedSession {
   wrappingKey: CryptoKey;
 }
 
-export function createVaultEngine(store: VaultStore): VaultEngine {
+function isPinKdf(kdf: VaultKdf): boolean {
+  return kdf === "pin-argon2id-wasm" || kdf === "pin-pbkdf2-sha256";
+}
+
+export function createVaultEngine(
+  store: VaultStore,
+  options: VaultEngineOptions = {},
+): VaultEngine {
   let unlockedSession: UnlockedSession | null = null;
 
   async function deriveWrappingKey(
@@ -347,6 +406,20 @@ export function createVaultEngine(store: VaultStore): VaultEngine {
     if (typeof input.pin !== "string") {
       throw new Error("Local Vault PIN is required to unlock this vault");
     }
+
+    if (kdf === "pin-argon2id-wasm") {
+      if (!options.deriveArgon2idKey) {
+        throw new Error(
+          "Argon2id WASM KDF adapter is required to unlock this vault",
+        );
+      }
+      return derivePinArgon2idWrappingKey(
+        input.pin,
+        salt,
+        options.deriveArgon2idKey,
+      );
+    }
+
     return derivePinWrappingKey(
       input.pin,
       salt,
@@ -393,7 +466,9 @@ export function createVaultEngine(store: VaultStore): VaultEngine {
 
       const requestedKdf: VaultKdf = hasPrf
         ? "webauthn-prf"
-        : "pin-pbkdf2-sha256";
+        : options.deriveArgon2idKey
+          ? "pin-argon2id-wasm"
+          : "pin-pbkdf2-sha256";
 
       const existingMeta = await store.getMeta(userId);
       const canaryKey = canaryStateKey(userId);
@@ -443,7 +518,10 @@ export function createVaultEngine(store: VaultStore): VaultEngine {
         return { unlocked: true, deviceId, kdf: requestedKdf };
       }
 
-      if (existingMeta.kdf !== requestedKdf) {
+      const modeMismatch = hasPrf
+        ? existingMeta.kdf !== "webauthn-prf"
+        : !isPinKdf(existingMeta.kdf);
+      if (modeMismatch) {
         input.prfBytes?.fill(0);
         throw new Error(
           existingMeta.kdf === "webauthn-prf"

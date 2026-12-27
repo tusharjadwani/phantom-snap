@@ -291,7 +291,9 @@ export function VaultLockedPanel({
   onLogout,
 }: VaultLockedPanelProps) {
   const [showPinForm, setShowPinForm] = useState(
-    vaultInfo.initialized && vaultInfo.kdf === "pin-pbkdf2-sha256",
+    vaultInfo.initialized &&
+      (vaultInfo.kdf === "pin-argon2id-wasm" ||
+        vaultInfo.kdf === "pin-pbkdf2-sha256"),
   );
   const [pin, setPin] = useState("");
   const [confirmPin, setConfirmPin] = useState("");
