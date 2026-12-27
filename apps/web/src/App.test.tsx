@@ -205,23 +205,42 @@ describe("App", () => {
       value: true,
       configurable: true,
     });
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: new Headers({ "content-type": "application/json" }),
-        json: async () => ({
-          id: "user-123",
-          username: "alice_01",
-          tier: "free",
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 204,
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            id: "user-123",
+            username: "alice_01",
+            tier: "free",
+          }),
+        };
+      }
+      if (url.endsWith("/api/v1/auth/passkeys")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => [],
+        };
+      }
+      if (url.endsWith("/api/v1/auth/logout")) {
+        return {
+          ok: true,
+          status: 204,
+          headers: new Headers(),
+        };
+      }
+      return {
+        ok: false,
+        status: 404,
+        statusText: "Not Found",
         headers: new Headers(),
-      });
+      };
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const mockClient = createMockWorkerClient();

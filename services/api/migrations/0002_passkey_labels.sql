@@ -1,0 +1,1 @@
+ALTER TABLE passkey_credentials ADD COLUMN IF NOT EXISTS label TEXT NOT NULL DEFAULT 'Passkey';

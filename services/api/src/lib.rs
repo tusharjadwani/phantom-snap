@@ -1,7 +1,7 @@
 pub mod auth;
 pub mod db;
 
-use auth::{auth_router, AuthConfig, ChallengeStore};
+use auth::{auth_router, AuthConfig, ChallengeStore, DeviceLinkStore};
 use axum::extract::State;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::routing::get;
@@ -22,6 +22,7 @@ pub struct AppState {
     pub db: Option<PgPool>,
     pub auth: Option<AuthConfig>,
     pub challenges: ChallengeStore,
+    pub device_links: DeviceLinkStore,
 }
 
 /// Resolves the single allowed browser origin from `ALLOWED_ORIGIN`.
@@ -89,6 +90,7 @@ pub fn build_router_with_auth(
         db,
         auth,
         challenges: ChallengeStore::new(),
+        device_links: DeviceLinkStore::new(),
     };
 
     let mut router = Router::new()

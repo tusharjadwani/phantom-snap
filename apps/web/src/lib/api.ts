@@ -67,7 +67,7 @@ async function parseErrorMessage(response: Response): Promise<string> {
 async function apiRequest<T>(
   path: string,
   options: {
-    method: "GET" | "POST";
+    method: "GET" | "POST" | "DELETE";
     body?: unknown;
   },
 ): Promise<T> {
@@ -96,6 +96,30 @@ async function apiRequest<T>(
   }
 
   return (await response.json()) as T;
+}
+
+export interface PasskeySummary {
+  credential_id: string;
+  label: string;
+  created_at: string;
+}
+
+export interface DeviceLinkStartResponse {
+  link_id: string;
+  poll_secret: string;
+  approve_code: string;
+  verification_code: string;
+  expires_in_secs: number;
+}
+
+export interface DeviceLinkInspectResponse {
+  verification_code: string;
+  expires_in_secs: number;
+}
+
+export interface DeviceLinkPollResponse {
+  status: "pending" | "approved" | string;
+  user: AuthUser | null;
 }
 
 export function getMe(): Promise<AuthUser> {
@@ -142,4 +166,76 @@ export function loginFinish(
 
 export function logout(): Promise<void> {
   return apiRequest<void>("/api/v1/auth/logout", { method: "POST" });
+}
+
+export function startDeviceLink(): Promise<DeviceLinkStartResponse> {
+  return apiRequest<DeviceLinkStartResponse>("/api/v1/auth/link/start", {
+    method: "POST",
+  });
+}
+
+export function inspectDeviceLink(
+  linkId: string,
+  approveCode: string,
+): Promise<DeviceLinkInspectResponse> {
+  return apiRequest<DeviceLinkInspectResponse>("/api/v1/auth/link/inspect", {
+    method: "POST",
+    body: { link_id: linkId, approve_code: approveCode },
+  });
+}
+
+export function approveDeviceLink(
+  linkId: string,
+  approveCode: string,
+): Promise<void> {
+  return apiRequest<void>("/api/v1/auth/link/approve", {
+    method: "POST",
+    body: { link_id: linkId, approve_code: approveCode },
+  });
+}
+
+export function pollDeviceLink(
+  linkId: string,
+  pollSecret: string,
+): Promise<DeviceLinkPollResponse> {
+  return apiRequest<DeviceLinkPollResponse>("/api/v1/auth/link/poll", {
+    method: "POST",
+    body: { link_id: linkId, poll_secret: pollSecret },
+  });
+}
+
+export function listPasskeys(): Promise<PasskeySummary[]> {
+  return apiRequest<PasskeySummary[]>("/api/v1/auth/passkeys", {
+    method: "GET",
+  });
+}
+
+export function addPasskeyStart(
+  label?: string,
+): Promise<WebAuthnChallengeResponse> {
+  const trimmed = label?.trim();
+  return apiRequest<WebAuthnChallengeResponse>(
+    "/api/v1/auth/passkeys/add/start",
+    {
+      method: "POST",
+      body: { label: trimmed ? trimmed : null },
+    },
+  );
+}
+
+export function addPasskeyFinish(
+  challengeId: string,
+  credential: SerializedRegisterCredential,
+): Promise<PasskeySummary> {
+  return apiRequest<PasskeySummary>("/api/v1/auth/passkeys/add/finish", {
+    method: "POST",
+    body: { challenge_id: challengeId, credential },
+  });
+}
+
+export function deletePasskey(credentialId: string): Promise<void> {
+  return apiRequest<void>(
+    `/api/v1/auth/passkeys/${encodeURIComponent(credentialId)}`,
+    { method: "DELETE" },
+  );
 }

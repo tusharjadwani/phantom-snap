@@ -8,6 +8,7 @@ import {
   type LockedVaultInfo,
   type UnlockedVaultInfo,
 } from "./features/auth/AuthPanel";
+import { DevicesAndPasskeysPanel } from "./features/auth/DevicesAndPasskeysPanel";
 import {
   abortPendingWebAuthn,
   createPasskeyCredential,
@@ -603,33 +604,52 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
             setAuthError(null);
           }}
           onSubmitPasskey={handlePasskeyAuth}
+          onLinked={(user) => {
+            void (async () => {
+              const vault = await refreshLockedVaultInfo(user);
+              setAuthError(null);
+              setAuthState({
+                kind: "locked",
+                user,
+                vault,
+                notice:
+                  "Device linked. Add a passkey for this browser below or unlock your local vault.",
+              });
+            })();
+          }}
         />
       )}
 
       {authState.kind === "locked" && (
-        <VaultLockedPanel
-          user={authState.user}
-          vaultInfo={authState.vault}
-          busy={authBusy}
-          busyStep={authBusyStep}
-          error={authError}
-          notice={authState.notice}
-          diagnostics={diagnostics}
-          onUnlockWithPasskey={handleUnlockWithPasskey}
-          onUnlockWithPin={handleUnlockWithPin}
-          onLogout={handleLogout}
-        />
+        <>
+          <VaultLockedPanel
+            user={authState.user}
+            vaultInfo={authState.vault}
+            busy={authBusy}
+            busyStep={authBusyStep}
+            error={authError}
+            notice={authState.notice}
+            diagnostics={diagnostics}
+            onUnlockWithPasskey={handleUnlockWithPasskey}
+            onUnlockWithPin={handleUnlockWithPin}
+            onLogout={handleLogout}
+          />
+          <DevicesAndPasskeysPanel />
+        </>
       )}
 
       {authState.kind === "unlocked" && (
-        <VaultUnlockedPanel
-          user={authState.user}
-          vault={authState.vault}
-          busy={authBusy}
-          error={authError}
-          onLockVault={handleLockVault}
-          onLogout={handleLogout}
-        />
+        <>
+          <VaultUnlockedPanel
+            user={authState.user}
+            vault={authState.vault}
+            busy={authBusy}
+            error={authError}
+            onLockVault={handleLockVault}
+            onLogout={handleLogout}
+          />
+          <DevicesAndPasskeysPanel />
+        </>
       )}
 
       <footer className="perimeter-bar" aria-label="Security perimeter status">
