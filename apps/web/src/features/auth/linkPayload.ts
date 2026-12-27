@@ -1,5 +1,6 @@
 export const LINK_PAYLOAD_PREFIX = "pslink:v1:";
 const URL_SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9_-]{16,128}$/;
+const PAIRING_CODE_PATTERN = /^[23456789ABCDEFGHJKMNPQRSTVWXYZ]{8}$/;
 
 export interface ParsedLinkPayload {
   linkId: string;
@@ -37,4 +38,17 @@ export function parseLinkPayload(raw: string): ParsedLinkPayload | null {
   }
 
   return { linkId, approveCode };
+}
+
+/**
+ * Normalizes and validates an 8-character pairing code (`XXXX-XXXX` or `XXXXXXXX`,
+ * case-insensitive, excluding ambiguous characters `0, 1, I, L, O, U`).
+ * Returns formatted `XXXX-XXXX` on success, or `null` if invalid.
+ */
+export function parsePairingCode(raw: string): string | null {
+  const cleaned = raw.trim().replace(/[-\s]+/g, "").toUpperCase();
+  if (!PAIRING_CODE_PATTERN.test(cleaned)) {
+    return null;
+  }
+  return `${cleaned.slice(0, 4)}-${cleaned.slice(4)}`;
 }

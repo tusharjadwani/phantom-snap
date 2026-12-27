@@ -1,4 +1,6 @@
-use crate::auth::linking::{link_approve, link_inspect, link_poll, link_start};
+use crate::auth::linking::{
+    link_approve, link_approve_code, link_inspect, link_inspect_code, link_poll, link_start,
+};
 use crate::auth::session::{
     build_clear_session_cookie, build_session_cookie, create_session, delete_session_by_token,
     extract_session_token, generate_session_token, AuthenticatedUser,
@@ -331,6 +333,8 @@ pub fn auth_router() -> Router<AppState> {
         .route("/link/start", post(link_start))
         .route("/link/inspect", post(link_inspect))
         .route("/link/approve", post(link_approve))
+        .route("/link/inspect-code", post(link_inspect_code))
+        .route("/link/approve-code", post(link_approve_code))
         .route("/link/poll", post(link_poll))
         .route("/passkeys", get(list_passkeys))
         .route("/passkeys/add/start", post(add_passkey_start))

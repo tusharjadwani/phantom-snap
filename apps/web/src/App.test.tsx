@@ -368,4 +368,189 @@ describe("App", () => {
       ),
     ).toBeDefined();
   });
+
+  it("shows Link a Device tab and post-link Save a Passkey prompt card with Not Now and Yes actions", async () => {
+    Object.defineProperty(window, "crossOriginIsolated", {
+      value: true,
+      configurable: true,
+    });
+
+    const linkedUser = {
+      id: "user-linked-1",
+      username: "bob_linked",
+      tier: "free",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return {
+          ok: false,
+          status: 401,
+          statusText: "Unauthorized",
+          headers: new Headers(),
+        };
+      }
+      if (url.endsWith("/api/v1/auth/link/start")) {
+        return new Response(
+          JSON.stringify({
+            link_id: "link_id_0123456789abcdef",
+            poll_secret: "poll_secret_0123456789abcdef",
+            approve_code: "approve_code_0123456789abcdef",
+            pairing_code: "AB23-CD45",
+            verification_code: "123-456",
+            expires_in_secs: 90,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/link/poll")) {
+        return new Response(
+          JSON.stringify({ status: "approved", user: linkedUser }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/passkeys") && (!init?.method || init.method === "GET")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/v1/auth/passkeys/add/start")) {
+        return new Response(
+          JSON.stringify({
+            challenge_id: "chal-prompt-1",
+            publicKey: { challenge: "abc" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/passkeys/add/finish")) {
+        return new Response(
+          JSON.stringify({
+            credential_id: "cred-new",
+            label: "This Browser",
+            created_at: "2026-12-27T12:00:00Z",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return {
+        ok: false,
+        status: 404,
+        statusText: "Not Found",
+        headers: new Headers(),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const webauthnMod = await import("./features/auth/webauthn");
+    vi.spyOn(webauthnMod, "createPasskeyCredential").mockResolvedValue({
+      credential: {
+        id: "cred-new",
+        rawId: "cred-new",
+        type: "public-key",
+        response: {
+          attestationObject: "att",
+          clientDataJSON: "cdj",
+        },
+        extensions: {},
+      },
+      prfBytes: new Uint8Array([1, 2, 3, 4]),
+      prfEnabled: true,
+      returnedExtensionKeys: ["prf"],
+      prfRequested: true,
+      prfRetriedWithoutExt: false,
+    });
+
+    const mockClient = createMockWorkerClient();
+    render(<App workerClientFactory={() => mockClient} />);
+
+    const linkTab = await screen.findByRole("tab", { name: "Link a Device" });
+    fireEvent.click(linkTab);
+
+    expect(
+      await screen.findByRole("heading", { name: "Save a Passkey for This Device?" }, { timeout: 4000 }),
+    ).toBeDefined();
+
+    // Test "Yes, Save Passkey" path.
+    fireEvent.click(screen.getByRole("button", { name: "Yes, Save Passkey" }));
+
+    expect(
+      await screen.findByText(/saved for this device\./i),
+    ).toBeDefined();
+    expect(
+      screen.queryByRole("heading", { name: "Save a Passkey for This Device?" }),
+    ).toBeNull();
+    expect(
+      await screen.findByText("Signed in with a passkey on this browser"),
+    ).toBeDefined();
+  });
+
+  it("dismisses post-link Save a Passkey prompt cleanly when clicking Not Now", async () => {
+    Object.defineProperty(window, "crossOriginIsolated", {
+      value: true,
+      configurable: true,
+    });
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return {
+          ok: false,
+          status: 401,
+          statusText: "Unauthorized",
+          headers: new Headers(),
+        };
+      }
+      if (url.endsWith("/api/v1/auth/link/start")) {
+        return new Response(
+          JSON.stringify({
+            link_id: "link_id_0123456789abcdef",
+            poll_secret: "poll_secret_0123456789abcdef",
+            approve_code: "approve_code_0123456789abcdef",
+            pairing_code: "AB23-CD45",
+            verification_code: "123-456",
+            expires_in_secs: 90,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/link/poll")) {
+        return new Response(
+          JSON.stringify({
+            status: "approved",
+            user: { id: "user-linked-2", username: "carol_linked", tier: "free" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/passkeys")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return {
+        ok: false,
+        status: 404,
+        statusText: "Not Found",
+        headers: new Headers(),
+      };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const mockClient = createMockWorkerClient();
+    render(<App workerClientFactory={() => mockClient} />);
+
+    fireEvent.click(await screen.findByRole("tab", { name: "Link a Device" }));
+    expect(
+      await screen.findByRole("heading", { name: "Save a Passkey for This Device?" }, { timeout: 4000 }),
+    ).toBeDefined();
+
+    fireEvent.click(screen.getByRole("button", { name: "Not Now" }));
+    expect(
+      screen.queryByRole("heading", { name: "Save a Passkey for This Device?" }),
+    ).toBeNull();
+  });
 });

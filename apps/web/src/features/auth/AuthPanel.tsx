@@ -194,7 +194,7 @@ export function SignedOutPanel({
           onClick={() => switchMode("link")}
           disabled={busy}
         >
-          Link with Phone
+          Link a Device
         </button>
       </div>
 

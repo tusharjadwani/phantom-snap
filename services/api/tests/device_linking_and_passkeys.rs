@@ -361,7 +361,7 @@ async fn protected_linking_and_passkey_endpoints_require_auth() {
     let app = build_router_with_auth(HTTPS_ORIGIN, Some(pool.clone()), Some(auth_config))
         .expect("build auth router");
 
-    let cases: [(Method, &str, &str); 6] = [
+    let cases: [(Method, &str, &str); 8] = [
         (
             Method::POST,
             "/api/v1/auth/link/inspect",
@@ -371,6 +371,16 @@ async fn protected_linking_and_passkey_endpoints_require_auth() {
             Method::POST,
             "/api/v1/auth/link/approve",
             r#"{"link_id":"x","approve_code":"y"}"#,
+        ),
+        (
+            Method::POST,
+            "/api/v1/auth/link/inspect-code",
+            r#"{"pairing_code":"AB23-CD45"}"#,
+        ),
+        (
+            Method::POST,
+            "/api/v1/auth/link/approve-code",
+            r#"{"pairing_code":"AB23-CD45"}"#,
         ),
         (Method::GET, "/api/v1/auth/passkeys", ""),
         (
@@ -515,5 +525,217 @@ async fn passkey_list_and_delete_enforce_isolation_and_last_passkey_guard() {
     assert_eq!(del_ok.status(), StatusCode::NO_CONTENT);
 
     cleanup_users(&pool, &[alice_id, bob_id]).await;
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn short_pairing_code_lifecycle_wrong_code_and_rate_limit() {
+    let Some(database_url) = database_url_or_fail_in_ci() else {
+        return;
+    };
+
+    let pool = connect_and_migrate(&database_url)
+        .await
+        .expect("connect_and_migrate");
+    let auth_config = AuthConfig::new(HTTPS_RP_ID, HTTPS_ORIGIN).expect("AuthConfig");
+    let app = build_router_with_auth(HTTPS_ORIGIN, Some(pool.clone()), Some(auth_config))
+        .expect("build auth router");
+
+    let seed = unique_test_id();
+    let user_id = Uuid::new_v4();
+    let limited_user_id = Uuid::new_v4();
+    let username = test_username("spc_", seed);
+    insert_user(&pool, user_id, &username).await;
+    insert_user(&pool, limited_user_id, &test_username("spr_", seed)).await;
+
+    let session_cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        create_session(&pool, user_id)
+            .await
+            .expect("create session")
+    );
+    let limited_cookie = format!(
+        "{SESSION_COOKIE_NAME}={}",
+        create_session(&pool, limited_user_id)
+            .await
+            .expect("create limited user session")
+    );
+
+    // 1. Start link request and verify 8-char XXXX-XXXX pairing_code is returned.
+    let start_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/link/start")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::empty())
+                .expect("build link/start"),
+        )
+        .await
+        .expect("send link/start");
+    assert_eq!(start_resp.status(), StatusCode::OK);
+    let start_bytes = start_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect link/start")
+        .to_bytes();
+    let start: DeviceLinkStartResponse =
+        serde_json::from_slice(&start_bytes).expect("parse DeviceLinkStartResponse");
+    assert_eq!(start.pairing_code.len(), 9);
+    assert_eq!(start.pairing_code.as_bytes()[4], b'-');
+
+    // 2. Wrong pairing code returns 400 Bad Request.
+    let wrong_inspect = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/link/inspect-code")
+                .header(header::COOKIE, &session_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "pairing_code": "2222-2222" }).to_string(),
+                ))
+                .expect("build wrong inspect-code"),
+        )
+        .await
+        .expect("send wrong inspect-code");
+    assert_eq!(wrong_inspect.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Lowercase no-hyphen input works for inspect-code.
+    let lower_no_hyphen = start.pairing_code.replace('-', "").to_ascii_lowercase();
+    let inspect_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/link/inspect-code")
+                .header(header::COOKIE, &session_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "pairing_code": lower_no_hyphen }).to_string(),
+                ))
+                .expect("build valid inspect-code"),
+        )
+        .await
+        .expect("send valid inspect-code");
+    assert_eq!(inspect_resp.status(), StatusCode::OK);
+    let inspect_bytes = inspect_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect inspect-code")
+        .to_bytes();
+    let inspected: DeviceLinkInspectResponse =
+        serde_json::from_slice(&inspect_bytes).expect("parse DeviceLinkInspectResponse");
+    assert_eq!(inspected.verification_code, start.verification_code);
+
+    // 4. Approve using lowercase no-hyphen input returns 204 No Content.
+    let approve_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/link/approve-code")
+                .header(header::COOKIE, &session_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "pairing_code": lower_no_hyphen }).to_string(),
+                ))
+                .expect("build valid approve-code"),
+        )
+        .await
+        .expect("send valid approve-code");
+    assert_eq!(approve_resp.status(), StatusCode::NO_CONTENT);
+
+    // 5. Poll returns approved and sets HttpOnly; SameSite=Strict; Secure session cookie.
+    let poll_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/link/poll")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "link_id": start.link_id,
+                        "poll_secret": start.poll_secret,
+                    })
+                    .to_string(),
+                ))
+                .expect("build approved poll"),
+        )
+        .await
+        .expect("send approved poll");
+    assert_eq!(poll_resp.status(), StatusCode::OK);
+    let set_cookie = poll_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("Set-Cookie header");
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Secure"));
+    let poll_bytes = poll_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect approved poll")
+        .to_bytes();
+    let poll_ok: DeviceLinkPollResponse =
+        serde_json::from_slice(&poll_bytes).expect("parse approved poll");
+    assert_eq!(poll_ok.status, "approved");
+    assert_eq!(
+        poll_ok.user,
+        Some(AuthUserResponse {
+            id: user_id.to_string(),
+            username,
+            tier: "free".to_string(),
+        })
+    );
+
+    // 6. Per-user sliding-window rate limiter enforces 10 requests / 60s -> 11th returns 429.
+    for attempt in 0..10 {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/auth/link/inspect-code")
+                    .header(header::COOKIE, &limited_cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "pairing_code": "2222-2222" }).to_string(),
+                    ))
+                    .expect("build rate limit probe"),
+            )
+            .await
+            .expect("send rate limit probe");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "attempt {attempt} should still be within rate limit"
+        );
+    }
+
+    let rate_limited_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/auth/link/inspect-code")
+                .header(header::COOKIE, &limited_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "pairing_code": "2222-2222" }).to_string(),
+                ))
+                .expect("build 11th rate limit probe"),
+        )
+        .await
+        .expect("send 11th rate limit probe");
+    assert_eq!(rate_limited_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    cleanup_users(&pool, &[user_id, limited_user_id]).await;
     pool.close().await;
 }
