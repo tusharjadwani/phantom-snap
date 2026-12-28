@@ -24,6 +24,12 @@ export type AuthMethod = "passkey" | "device-link" | "session";
 export interface DevicesAndPasskeysPanelProps {
   authMethod?: AuthMethod;
   refreshKey?: number;
+  vaultUnlocked?: boolean;
+  onPasskeyAdded?: (payload: {
+    credentialId: string;
+    prfBytes: Uint8Array | null;
+  }) => Promise<boolean>;
+  onPasskeyRemoved?: (credentialId: string) => Promise<void>;
 }
 
 type PendingApprovalTarget =
@@ -83,6 +89,9 @@ function stopMediaStream(stream: MediaStream | null) {
 export function DevicesAndPasskeysPanel({
   authMethod = "session",
   refreshKey = 0,
+  vaultUnlocked = false,
+  onPasskeyAdded,
+  onPasskeyRemoved,
 }: DevicesAndPasskeysPanelProps) {
   const [passkeys, setPasskeys] = useState<PasskeySummary[]>([]);
   const [loadingPasskeys, setLoadingPasskeys] = useState(true);
@@ -335,7 +344,32 @@ export function DevicesAndPasskeysPanel({
       );
       setPasskeys((prev) => [...prev, created]);
       setPasskeyLabel(detectDefaultDeviceLabel());
-      setPasskeyNotice(`Added passkey "${created.label}".`);
+
+      if (vaultUnlocked) {
+        if (prfBytes && onPasskeyAdded) {
+          const handedOff = prfBytes;
+          prfBytes = null;
+          const bound = await onPasskeyAdded({
+            credentialId: created.credential_id,
+            prfBytes: handedOff,
+          });
+          if (bound) {
+            setPasskeyNotice(
+              `Added passkey "${created.label}" and authorized it for this browser's vault.`,
+            );
+          } else {
+            setPasskeyNotice(
+              "Passkey saved. To unlock this browser's vault with it before removing older passkeys, click 'Authorize Another Passkey for Vault' above.",
+            );
+          }
+        } else {
+          setPasskeyNotice(
+            "Passkey saved. To unlock this browser's vault with it before removing older passkeys, click 'Authorize Another Passkey for Vault' above.",
+          );
+        }
+      } else {
+        setPasskeyNotice(`Added passkey "${created.label}".`);
+      }
     } catch (err: unknown) {
       if (isInvalidStateError(err)) {
         setPasskeyError(
@@ -364,6 +398,13 @@ export function DevicesAndPasskeysPanel({
     try {
       await deletePasskey(credentialId);
       setPasskeys((prev) => prev.filter((item) => item.credential_id !== credentialId));
+      if (vaultUnlocked && onPasskeyRemoved) {
+        try {
+          await onPasskeyRemoved(credentialId);
+        } catch {
+          // Ignore if passkey was not bound to this browser's vault or is the last slot.
+        }
+      }
       setPasskeyNotice("Passkey removed.");
     } catch (err: unknown) {
       setPasskeyError(getErrorText(err, "Failed to remove passkey."));

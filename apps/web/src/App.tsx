@@ -40,6 +40,7 @@ import {
   createCryptoWorkerClient,
   type CryptoWorkerClient,
 } from "./lib/workerRpc";
+import type { VaultSlotSummary } from "./workers/vault";
 
 interface HealthResponse {
   status: string;
@@ -70,6 +71,7 @@ type AuthSessionState =
       kind: "unlocked";
       user: AuthUser;
       vault: UnlockedVaultInfo;
+      notice: string | null;
     };
 
 export interface AppProps {
@@ -208,14 +210,28 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
               setAuthState({
                 kind: "unlocked",
                 user,
-                vault: { deviceId: status.deviceId, kdf: status.kdf },
+                vault: {
+                  deviceId: status.deviceId,
+                  kdf: status.kdf,
+                  slotCount: status.slotCount,
+                  hasPrfSlot: status.hasPrfSlot,
+                  hasPinSlot: status.hasPinSlot,
+                  slots: status.slots,
+                },
+                notice: null,
               });
               return;
             }
             setAuthState({
               kind: "locked",
               user,
-              vault: { initialized: status.initialized, kdf: status.kdf },
+              vault: {
+                initialized: status.initialized,
+                kdf: status.kdf,
+                slotCount: status.slotCount,
+                hasPrfSlot: status.hasPrfSlot,
+                hasPinSlot: status.hasPinSlot,
+              },
               notice: null,
             });
             return;
@@ -227,7 +243,13 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         setAuthState({
           kind: "locked",
           user,
-          vault: { initialized: false, kdf: null },
+          vault: {
+            initialized: false,
+            kdf: null,
+            slotCount: 0,
+            hasPrfSlot: false,
+            hasPinSlot: false,
+          },
           notice: null,
         });
       } catch {
@@ -253,19 +275,62 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
   async function refreshLockedVaultInfo(user: AuthUser): Promise<LockedVaultInfo> {
     const client = workerRef.current;
     if (!client) {
-      return { initialized: false, kdf: null };
+      return {
+        initialized: false,
+        kdf: null,
+        slotCount: 0,
+        hasPrfSlot: false,
+        hasPinSlot: false,
+      };
     }
     try {
       const status = await client.getVaultStatus({ userId: user.id });
-      return { initialized: status.initialized, kdf: status.kdf };
+      return {
+        initialized: status.initialized,
+        kdf: status.kdf,
+        slotCount: status.slotCount,
+        hasPrfSlot: status.hasPrfSlot,
+        hasPinSlot: status.hasPinSlot,
+      };
     } catch {
-      return { initialized: false, kdf: null };
+      return {
+        initialized: false,
+        kdf: null,
+        slotCount: 0,
+        hasPrfSlot: false,
+        hasPinSlot: false,
+      };
     }
+  }
+
+  function applyUpdatedSlotsToUnlocked(
+    user: AuthUser,
+    prevVault: UnlockedVaultInfo,
+    slots: VaultSlotSummary[],
+    notice: string | null,
+  ) {
+    setAuthState({
+      kind: "unlocked",
+      user,
+      vault: {
+        ...prevVault,
+        slotCount: slots.length,
+        hasPrfSlot: slots.some((slot) => slot.kdf === "webauthn-prf"),
+        hasPinSlot: slots.some(
+          (slot) =>
+            slot.kdf === "pin-argon2id-wasm" ||
+            slot.kdf === "pin-pbkdf2-sha256",
+        ),
+        slots,
+      },
+      notice,
+    });
   }
 
   async function unlockWithPrfOrTransition(
     user: AuthUser,
     prfBytes: Uint8Array | null,
+    credentialId: string | undefined,
     fallbackNotice: string,
     latestDiagnostics: WebAuthnDiagnostics,
   ): Promise<void> {
@@ -277,12 +342,22 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         const unlocked = await client.unlockVault({
           userId: user.id,
           prfBytes,
+          ...(credentialId !== undefined ? { credentialId } : {}),
         });
+        const status = await client.getVaultStatus({ userId: user.id });
         setDiagnostics({ ...latestDiagnostics, step: "done" });
         setAuthState({
           kind: "unlocked",
           user,
-          vault: { deviceId: unlocked.deviceId, kdf: unlocked.kdf },
+          vault: {
+            deviceId: unlocked.deviceId,
+            kdf: unlocked.kdf,
+            slotCount: status.slotCount,
+            hasPrfSlot: status.hasPrfSlot,
+            hasPinSlot: status.hasPinSlot,
+            slots: status.slots,
+          },
+          notice: null,
         });
         return;
       } catch (error: unknown) {
@@ -365,6 +440,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         await unlockWithPrfOrTransition(
           user,
           transferredPrf,
+          ceremony.credential.id,
           "Passkey registered. Unlock your vault with your passkey or create a Local Vault PIN.",
           currentDiagnostics,
         );
@@ -403,6 +479,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         await unlockWithPrfOrTransition(
           user,
           transferredPrf,
+          ceremony.credential.id,
           "Your authenticator did not return a PRF key. Use a Local Vault PIN to unlock.",
           currentDiagnostics,
         );
@@ -476,6 +553,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       await unlockWithPrfOrTransition(
         verifiedUser,
         transferredPrf,
+        ceremony.credential.id,
         "No PRF output was returned by this passkey. Use a Local Vault PIN instead.",
         currentDiagnostics,
       );
@@ -512,16 +590,204 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         userId: authState.user.id,
         pin,
       });
+      const status = await client.getVaultStatus({ userId: authState.user.id });
       setAuthState({
         kind: "unlocked",
         user: authState.user,
-        vault: { deviceId: unlocked.deviceId, kdf: unlocked.kdf },
+        vault: {
+          deviceId: unlocked.deviceId,
+          kdf: unlocked.kdf,
+          slotCount: status.slotCount,
+          hasPrfSlot: status.hasPrfSlot,
+          hasPinSlot: status.hasPinSlot,
+          slots: status.slots,
+        },
+        notice: null,
       });
     } catch (error: unknown) {
       setAuthError(getErrorMessage(error, "Failed to unlock vault with PIN."));
     } finally {
       setAuthBusy(false);
       setAuthBusyStep(null);
+    }
+  }
+
+  async function handleAuthorizePasskeyForVault() {
+    if (authState.kind !== "unlocked") {
+      return;
+    }
+
+    const client = workerRef.current;
+    if (!client) {
+      setAuthError("Crypto worker is unavailable.");
+      return;
+    }
+
+    const { user, vault } = authState;
+    setAuthBusy(true);
+    setAuthBusyStep("contacting");
+    setAuthError(null);
+
+    let prfBytes: Uint8Array | null = null;
+    try {
+      const challenge = await loginStart(user.username);
+      setAuthBusyStep("waiting-passkey");
+      const ceremony = await getPasskeyCredential(challenge.publicKey);
+      prfBytes = ceremony.prfBytes;
+      setAuthBusyStep("verifying");
+
+      await loginFinish(challenge.challenge_id, ceremony.credential);
+      if (!prfBytes) {
+        setAuthError(
+          "This passkey did not return PRF output, so it cannot be bound to the local vault.",
+        );
+        return;
+      }
+
+      const handedOff = prfBytes;
+      prfBytes = null;
+      const updated = await client.addVaultSlot({
+        prfBytes: handedOff,
+        credentialId: ceremony.credential.id,
+      });
+      applyUpdatedSlotsToUnlocked(
+        user,
+        vault,
+        updated.slots,
+        "Passkey authorized for this browser's vault.",
+      );
+    } catch (error: unknown) {
+      setAuthError(
+        getErrorMessage(error, "Failed to authorize passkey for vault."),
+      );
+    } finally {
+      if (prfBytes) {
+        prfBytes.fill(0);
+      }
+      setAuthBusy(false);
+      setAuthBusyStep(null);
+    }
+  }
+
+  async function handleSaveBackupPin(pin: string) {
+    if (authState.kind !== "unlocked") {
+      return;
+    }
+
+    const client = workerRef.current;
+    if (!client) {
+      setAuthError("Crypto worker is unavailable.");
+      return;
+    }
+
+    const { user, vault } = authState;
+    setAuthBusy(true);
+    setAuthBusyStep("unlocking");
+    setAuthError(null);
+
+    try {
+      const updated = await client.addVaultSlot({ pin });
+      applyUpdatedSlotsToUnlocked(
+        user,
+        vault,
+        updated.slots,
+        "Backup Vault PIN saved for this browser.",
+      );
+    } catch (error: unknown) {
+      setAuthError(getErrorMessage(error, "Failed to save Backup Vault PIN."));
+    } finally {
+      setAuthBusy(false);
+      setAuthBusyStep(null);
+    }
+  }
+
+  async function handleResetVault() {
+    if (authState.kind !== "locked") {
+      return;
+    }
+
+    const client = workerRef.current;
+    if (!client) {
+      setAuthError("Crypto worker is unavailable.");
+      return;
+    }
+
+    const { user } = authState;
+    setAuthBusy(true);
+    setAuthBusyStep("locking");
+    setAuthError(null);
+
+    try {
+      await client.resetVault({ userId: user.id });
+      const vault = await refreshLockedVaultInfo(user);
+      setAuthState({
+        kind: "locked",
+        user,
+        vault,
+        notice:
+          "Local device vault cleared. Unlock with your passkey or create a new Local Vault PIN to initialize fresh device keys.",
+      });
+    } catch (error: unknown) {
+      setAuthError(getErrorMessage(error, "Failed to reset local vault."));
+    } finally {
+      setAuthBusy(false);
+      setAuthBusyStep(null);
+    }
+  }
+
+  async function handlePasskeyAdded(payload: {
+    credentialId: string;
+    prfBytes: Uint8Array | null;
+  }): Promise<boolean> {
+    if (authState.kind !== "unlocked" || !payload.prfBytes) {
+      payload.prfBytes?.fill(0);
+      return false;
+    }
+
+    const client = workerRef.current;
+    if (!client) {
+      payload.prfBytes.fill(0);
+      return false;
+    }
+
+    try {
+      const updated = await client.addVaultSlot({
+        prfBytes: payload.prfBytes,
+        credentialId: payload.credentialId,
+      });
+      applyUpdatedSlotsToUnlocked(
+        authState.user,
+        authState.vault,
+        updated.slots,
+        "New passkey authorized for this browser's vault.",
+      );
+      return true;
+    } catch {
+      payload.prfBytes.fill(0);
+      return false;
+    }
+  }
+
+  async function handlePasskeyRemoved(credentialId: string): Promise<void> {
+    if (authState.kind !== "unlocked") {
+      return;
+    }
+
+    const client = workerRef.current;
+    if (!client) {
+      return;
+    }
+
+    try {
+      const updated = await client.removeVaultSlot({ credentialId });
+      applyUpdatedSlotsToUnlocked(
+        authState.user,
+        authState.vault,
+        updated.slots,
+        null,
+      );
+    } catch {
+      // Ignore if the removed passkey wasn't bound or was the last remaining slot.
     }
   }
 
@@ -781,11 +1047,13 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
             diagnostics={diagnostics}
             onUnlockWithPasskey={handleUnlockWithPasskey}
             onUnlockWithPin={handleUnlockWithPin}
+            onResetVault={handleResetVault}
             onLogout={handleLogout}
           />
           <DevicesAndPasskeysPanel
             authMethod={authMethod}
             refreshKey={passkeyRefreshKey}
+            vaultUnlocked={false}
           />
         </>
       )}
@@ -797,12 +1065,18 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
             vault={authState.vault}
             busy={authBusy}
             error={authError}
+            notice={authState.notice}
+            onAuthorizePasskey={handleAuthorizePasskeyForVault}
+            onSaveBackupPin={handleSaveBackupPin}
             onLockVault={handleLockVault}
             onLogout={handleLogout}
           />
           <DevicesAndPasskeysPanel
             authMethod={authMethod}
             refreshKey={passkeyRefreshKey}
+            vaultUnlocked
+            onPasskeyAdded={handlePasskeyAdded}
+            onPasskeyRemoved={handlePasskeyRemoved}
           />
         </>
       )}

@@ -7,6 +7,8 @@ import type {
   WorkerMediaEncryptedResponse,
   WorkerPongResponse,
   WorkerVaultLockedResponse,
+  WorkerVaultResetResponse,
+  WorkerVaultSlotsUpdatedResponse,
   WorkerVaultStatusResponse,
   WorkerVaultUnlockedResponse,
 } from "../workers/crypto.worker";
@@ -19,6 +21,8 @@ export type {
   WorkerMediaEncryptedResponse,
   WorkerPongResponse,
   WorkerVaultLockedResponse,
+  WorkerVaultResetResponse,
+  WorkerVaultSlotsUpdatedResponse,
   WorkerVaultStatusResponse,
   WorkerVaultUnlockedResponse,
 };
@@ -26,7 +30,19 @@ export type {
 export interface UnlockVaultParams {
   userId: string;
   prfBytes?: Uint8Array;
+  credentialId?: string;
   pin?: string;
+}
+
+export interface AddVaultSlotParams {
+  prfBytes?: Uint8Array;
+  credentialId?: string;
+  pin?: string;
+}
+
+export interface RemoveVaultSlotParams {
+  slotId?: string;
+  credentialId?: string;
 }
 
 export interface EncryptMediaParams {
@@ -52,6 +68,18 @@ export interface CryptoWorkerClient {
     params: UnlockVaultParams,
     timeoutMs?: number,
   ) => Promise<WorkerVaultUnlockedResponse>;
+  addVaultSlot: (
+    params: AddVaultSlotParams,
+    timeoutMs?: number,
+  ) => Promise<WorkerVaultSlotsUpdatedResponse>;
+  removeVaultSlot: (
+    params: RemoveVaultSlotParams,
+    timeoutMs?: number,
+  ) => Promise<WorkerVaultSlotsUpdatedResponse>;
+  resetVault: (
+    params: { userId: string },
+    timeoutMs?: number,
+  ) => Promise<WorkerVaultResetResponse>;
   lockVault: (timeoutMs?: number) => Promise<WorkerVaultLockedResponse>;
   getDevicePublicKeys: (
     timeoutMs?: number,
@@ -226,6 +254,9 @@ export function createCryptoWorkerClient(
                 type: "unlockVault",
                 userId: params.userId,
                 prfBytes: transferable,
+                ...(params.credentialId !== undefined
+                  ? { credentialId: params.credentialId }
+                  : {}),
               },
               // Detach raw PRF key material from the main UI thread immediately.
               transfer: [transferable.buffer],
@@ -244,6 +275,80 @@ export function createCryptoWorkerClient(
         "vaultUnlocked",
         timeoutMs,
         "Vault unlock timed out",
+      );
+    },
+
+    addVaultSlot(
+      params: AddVaultSlotParams,
+      timeoutMs = DEFAULT_VAULT_TIMEOUT_MS,
+    ): Promise<WorkerVaultSlotsUpdatedResponse> {
+      return sendRequest<WorkerVaultSlotsUpdatedResponse>(
+        (id) => {
+          if (params.prfBytes) {
+            const transferable = prepareTransferableBytes(params.prfBytes, true);
+            return {
+              message: {
+                id,
+                type: "addVaultSlot",
+                prfBytes: transferable,
+                ...(params.credentialId !== undefined
+                  ? { credentialId: params.credentialId }
+                  : {}),
+              },
+              transfer: [transferable.buffer],
+            };
+          }
+
+          return {
+            message: {
+              id,
+              type: "addVaultSlot",
+              pin: params.pin,
+            },
+          };
+        },
+        "vaultSlotsUpdated",
+        timeoutMs,
+        "Adding vault unlock method timed out",
+      );
+    },
+
+    removeVaultSlot(
+      params: RemoveVaultSlotParams,
+      timeoutMs = DEFAULT_VAULT_TIMEOUT_MS,
+    ): Promise<WorkerVaultSlotsUpdatedResponse> {
+      return sendRequest<WorkerVaultSlotsUpdatedResponse>(
+        (id) => ({
+          message: {
+            id,
+            type: "removeVaultSlot",
+            ...(params.slotId !== undefined ? { slotId: params.slotId } : {}),
+            ...(params.credentialId !== undefined
+              ? { credentialId: params.credentialId }
+              : {}),
+          },
+        }),
+        "vaultSlotsUpdated",
+        timeoutMs,
+        "Removing vault unlock method timed out",
+      );
+    },
+
+    resetVault(
+      params: { userId: string },
+      timeoutMs = DEFAULT_VAULT_TIMEOUT_MS,
+    ): Promise<WorkerVaultResetResponse> {
+      return sendRequest<WorkerVaultResetResponse>(
+        (id) => ({
+          message: {
+            id,
+            type: "resetVault",
+            userId: params.userId,
+          },
+        }),
+        "vaultReset",
+        timeoutMs,
+        "Vault reset timed out",
       );
     },
 

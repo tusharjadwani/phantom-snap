@@ -592,6 +592,32 @@ button[aria-busy="true"] {
   border-radius: 10px;
 }
 
+.vault-methods-section {
+  padding-top: 14px;
+  border-top: 1px solid #222b3b;
+}
+
+.slot-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.vault-reset-section {
+  padding-top: 12px;
+  border-top: 1px solid #222b3b;
+}
+
+.reset-confirm-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  background-color: rgba(239, 68, 68, 0.08);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  border-radius: 10px;
+}
+
 @media (max-width: 520px) {
   .perimeter-items,
   .button-row,

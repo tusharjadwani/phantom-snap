@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import type { AuthUser } from "../../lib/api";
-import type { VaultKdf } from "../../workers/vault";
+import type { VaultKdf, VaultSlotSummary } from "../../workers/vault";
 import { DeviceLinkPanel } from "./DeviceLinkPanel";
 import type { WebAuthnDiagnostics } from "./webauthn";
 
@@ -18,11 +18,18 @@ export type AuthBusyStep =
 export interface LockedVaultInfo {
   initialized: boolean;
   kdf: VaultKdf | null;
+  slotCount: number;
+  hasPrfSlot: boolean;
+  hasPinSlot: boolean;
 }
 
 export interface UnlockedVaultInfo {
   deviceId: string;
   kdf: VaultKdf;
+  slotCount: number;
+  hasPrfSlot: boolean;
+  hasPinSlot: boolean;
+  slots: VaultSlotSummary[];
 }
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9_-]{3,32}$/;
@@ -275,6 +282,7 @@ export interface VaultLockedPanelProps {
   diagnostics: WebAuthnDiagnostics;
   onUnlockWithPasskey: () => Promise<void>;
   onUnlockWithPin: (pin: string) => Promise<void>;
+  onResetVault: () => Promise<void>;
   onLogout: () => Promise<void>;
 }
 
@@ -288,16 +296,17 @@ export function VaultLockedPanel({
   diagnostics,
   onUnlockWithPasskey,
   onUnlockWithPin,
+  onResetVault,
   onLogout,
 }: VaultLockedPanelProps) {
+  const canUsePin = !vaultInfo.initialized || vaultInfo.hasPinSlot;
   const [showPinForm, setShowPinForm] = useState(
-    vaultInfo.initialized &&
-      (vaultInfo.kdf === "pin-argon2id-wasm" ||
-        vaultInfo.kdf === "pin-pbkdf2-sha256"),
+    vaultInfo.initialized && vaultInfo.hasPinSlot && !vaultInfo.hasPrfSlot,
   );
   const [pin, setPin] = useState("");
   const [confirmPin, setConfirmPin] = useState("");
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [confirmingReset, setConfirmingReset] = useState(false);
 
   const isFirstPinSetup = !vaultInfo.initialized;
   const displayedError = validationError ?? error;
@@ -318,6 +327,15 @@ export function VaultLockedPanel({
     setConfirmPin("");
     setValidationError(null);
     await onUnlockWithPin(candidatePin);
+  }
+
+  async function handleConfirmReset() {
+    setConfirmingReset(false);
+    setShowPinForm(false);
+    setPin("");
+    setConfirmPin("");
+    setValidationError(null);
+    await onResetVault();
   }
 
   return (
@@ -362,13 +380,28 @@ export function VaultLockedPanel({
             setShowPinForm((prev) => !prev);
             setValidationError(null);
           }}
-          disabled={busy}
+          disabled={busy || !canUsePin}
+          title={
+            canUsePin
+              ? undefined
+              : "No Backup Vault PIN is configured for this browser"
+          }
         >
-          {showPinForm ? "Hide Local Vault PIN" : "Use Local Vault PIN"}
+          {showPinForm && canUsePin
+            ? "Hide Local Vault PIN"
+            : "Use Local Vault PIN"}
         </button>
       </div>
 
-      {showPinForm && (
+      {!canUsePin && (
+        <p className="field-hint">
+          Only Passkey PRF is configured for this browser&apos;s vault. Unlock
+          with your passkey, or use Reset Local Device Vault below if you
+          removed the original passkey.
+        </p>
+      )}
+
+      {showPinForm && canUsePin && (
         <form
           className="auth-form pin-form"
           noValidate
@@ -432,6 +465,51 @@ export function VaultLockedPanel({
         </form>
       )}
 
+      {vaultInfo.initialized && (
+        <div className="subsection vault-reset-section">
+          {!confirmingReset ? (
+            <button
+              type="button"
+              className="ghost-button"
+              onClick={() => setConfirmingReset(true)}
+              disabled={busy}
+            >
+              Reset Local Device Vault
+            </button>
+          ) : (
+            <div
+              className="reset-confirm-box"
+              role="region"
+              aria-label="Confirm local vault reset"
+            >
+              <p className="field-hint">
+                This clears only this browser&apos;s encrypted local vault and
+                creates fresh device encryption keys. Your account and passkeys
+                remain intact.
+              </p>
+              <div className="button-row">
+                <button
+                  type="button"
+                  className="danger-button"
+                  onClick={() => void handleConfirmReset()}
+                  disabled={busy}
+                >
+                  Confirm Reset
+                </button>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => setConfirmingReset(false)}
+                  disabled={busy}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {displayedError && (
         <p className="form-error" role="alert">
           {displayedError}
@@ -461,6 +539,9 @@ export interface VaultUnlockedPanelProps {
   vault: UnlockedVaultInfo;
   busy: boolean;
   error: string | null;
+  notice?: string | null;
+  onAuthorizePasskey: () => Promise<void>;
+  onSaveBackupPin: (pin: string) => Promise<void>;
   onLockVault: () => Promise<void>;
   onLogout: () => Promise<void>;
 }
@@ -470,9 +551,41 @@ export function VaultUnlockedPanel({
   vault,
   busy,
   error,
+  notice = null,
+  onAuthorizePasskey,
+  onSaveBackupPin,
   onLockVault,
   onLogout,
 }: VaultUnlockedPanelProps) {
+  const [showBackupPinForm, setShowBackupPinForm] = useState(false);
+  const [backupPin, setBackupPin] = useState("");
+  const [confirmBackupPin, setConfirmBackupPin] = useState("");
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  const prfSlotCount = vault.slots.filter(
+    (slot) => slot.kdf === "webauthn-prf",
+  ).length;
+  const displayedError = pinError ?? error;
+
+  async function handleBackupPinSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (backupPin.length < 8) {
+      setPinError("Backup Vault PIN must be at least 8 characters.");
+      return;
+    }
+    if (backupPin !== confirmBackupPin) {
+      setPinError("Backup PIN entries do not match.");
+      return;
+    }
+
+    const candidatePin = backupPin;
+    setBackupPin("");
+    setConfirmBackupPin("");
+    setPinError(null);
+    await onSaveBackupPin(candidatePin);
+    setShowBackupPinForm(false);
+  }
+
   return (
     <section className="panel" aria-label="Vault session status">
       <div className="panel-header">
@@ -494,9 +607,107 @@ export function VaultUnlockedPanel({
         </div>
       </dl>
 
-      {error && (
+      <div className="subsection vault-methods-section">
+        <h3 className="subsection-title">Vault Unlock Methods</h3>
+        <div className="slot-badges">
+          {prfSlotCount > 0 && (
+            <span className="badge badge-ok">
+              Passkey PRF ({prfSlotCount})
+            </span>
+          )}
+          {vault.hasPinSlot && (
+            <span className="badge badge-neutral">Backup PIN</span>
+          )}
+        </div>
+
+        <div className="stack-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => void onAuthorizePasskey()}
+            disabled={busy}
+          >
+            Authorize Another Passkey for Vault
+          </button>
+
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => {
+              setShowBackupPinForm((prev) => !prev);
+              setPinError(null);
+            }}
+            disabled={busy}
+          >
+            {showBackupPinForm
+              ? "Cancel Backup PIN"
+              : vault.hasPinSlot
+                ? "Update Backup Vault PIN"
+                : "Add / Update Backup Vault PIN"}
+          </button>
+        </div>
+
+        {showBackupPinForm && (
+          <form
+            className="auth-form pin-form"
+            noValidate
+            onSubmit={(event) => void handleBackupPinSubmit(event)}
+          >
+            <label className="field-label" htmlFor="backup-vault-pin">
+              Backup Vault PIN
+            </label>
+            <input
+              id="backup-vault-pin"
+              name="backupPin"
+              type="password"
+              className="text-input"
+              autoComplete="new-password"
+              placeholder="At least 8 characters"
+              minLength={8}
+              value={backupPin}
+              onChange={(event) => setBackupPin(event.target.value)}
+              disabled={busy}
+              required
+            />
+
+            <label className="field-label" htmlFor="backup-vault-pin-confirm">
+              Confirm Backup Vault PIN
+            </label>
+            <input
+              id="backup-vault-pin-confirm"
+              name="confirmBackupPin"
+              type="password"
+              className="text-input"
+              autoComplete="new-password"
+              placeholder="Re-enter Backup PIN"
+              minLength={8}
+              value={confirmBackupPin}
+              onChange={(event) => setConfirmBackupPin(event.target.value)}
+              disabled={busy}
+              required
+            />
+
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={busy}
+              aria-busy={busy}
+            >
+              Save Backup PIN
+            </button>
+          </form>
+        )}
+      </div>
+
+      {notice && (
+        <p className="api-status api-status-ok" role="status">
+          {notice}
+        </p>
+      )}
+
+      {displayedError && (
         <p className="form-error" role="alert">
-          {error}
+          {displayedError}
         </p>
       )}
 
