@@ -2,6 +2,7 @@ import {
   createIndexedDbVaultStore,
   createVaultEngine,
   type VaultKdf,
+  type VaultSlotSummary,
 } from "./vault";
 import {
   createMlsIdentity,
@@ -30,7 +31,29 @@ export interface WorkerUnlockVaultRequest {
   type: "unlockVault";
   userId: string;
   prfBytes?: Uint8Array;
+  credentialId?: string;
   pin?: string;
+}
+
+export interface WorkerAddVaultSlotRequest {
+  id: number;
+  type: "addVaultSlot";
+  prfBytes?: Uint8Array;
+  credentialId?: string;
+  pin?: string;
+}
+
+export interface WorkerRemoveVaultSlotRequest {
+  id: number;
+  type: "removeVaultSlot";
+  slotId?: string;
+  credentialId?: string;
+}
+
+export interface WorkerResetVaultRequest {
+  id: number;
+  type: "resetVault";
+  userId: string;
 }
 
 export interface WorkerLockVaultRequest {
@@ -70,6 +93,9 @@ export type CryptoWorkerRequest =
   | WorkerPingRequest
   | WorkerGetVaultStatusRequest
   | WorkerUnlockVaultRequest
+  | WorkerAddVaultSlotRequest
+  | WorkerRemoveVaultSlotRequest
+  | WorkerResetVaultRequest
   | WorkerLockVaultRequest
   | WorkerGetDevicePublicKeysRequest
   | WorkerGenerateKeyPackagesRequest
@@ -89,6 +115,10 @@ export interface WorkerVaultStatusResponse {
   unlocked: boolean;
   kdf: VaultKdf | null;
   deviceId: string | null;
+  slotCount: number;
+  hasPrfSlot: boolean;
+  hasPinSlot: boolean;
+  slots: VaultSlotSummary[];
 }
 
 export interface WorkerVaultUnlockedResponse {
@@ -97,6 +127,17 @@ export interface WorkerVaultUnlockedResponse {
   unlocked: true;
   deviceId: string;
   kdf: VaultKdf;
+}
+
+export interface WorkerVaultSlotsUpdatedResponse {
+  id: number;
+  type: "vaultSlotsUpdated";
+  slots: VaultSlotSummary[];
+}
+
+export interface WorkerVaultResetResponse {
+  id: number;
+  type: "vaultReset";
 }
 
 export interface WorkerVaultLockedResponse {
@@ -143,6 +184,8 @@ export type CryptoWorkerResponse =
   | WorkerPongResponse
   | WorkerVaultStatusResponse
   | WorkerVaultUnlockedResponse
+  | WorkerVaultSlotsUpdatedResponse
+  | WorkerVaultResetResponse
   | WorkerVaultLockedResponse
   | WorkerDevicePublicKeysResponse
   | WorkerKeyPackagesGeneratedResponse
@@ -245,6 +288,7 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
         const result = await vault.unlockVault({
           userId: message.userId,
           prfBytes: message.prfBytes,
+          credentialId: message.credentialId,
           pin: message.pin,
         });
 
@@ -277,6 +321,43 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
           unlocked: result.unlocked,
           deviceId: result.deviceId,
           kdf: result.kdf,
+        });
+        return;
+      }
+
+      case "addVaultSlot": {
+        const slots = await vault.addVaultSlot({
+          prfBytes: message.prfBytes,
+          credentialId: message.credentialId,
+          pin: message.pin,
+        });
+        workerScope.postMessage({
+          id: message.id,
+          type: "vaultSlotsUpdated",
+          slots,
+        });
+        return;
+      }
+
+      case "removeVaultSlot": {
+        const slots = await vault.removeVaultSlot({
+          slotId: message.slotId,
+          credentialId: message.credentialId,
+        });
+        workerScope.postMessage({
+          id: message.id,
+          type: "vaultSlotsUpdated",
+          slots,
+        });
+        return;
+      }
+
+      case "resetVault": {
+        clearActiveMls();
+        await vault.resetVault(message.userId);
+        workerScope.postMessage({
+          id: message.id,
+          type: "vaultReset",
         });
         return;
       }
@@ -370,7 +451,10 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
       }
     }
   } catch (error: unknown) {
-    if (message.type === "unlockVault" && message.prfBytes) {
+    if (
+      (message.type === "unlockVault" || message.type === "addVaultSlot") &&
+      message.prfBytes
+    ) {
       message.prfBytes.fill(0);
     }
     if (message.type === "encryptMedia") {

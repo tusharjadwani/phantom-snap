@@ -19,6 +19,10 @@ function createMockWorkerClient(
       unlocked: false,
       kdf: null,
       deviceId: null,
+      slotCount: 0,
+      hasPrfSlot: false,
+      hasPinSlot: false,
+      slots: [],
     }),
     unlockVault: vi.fn().mockResolvedValue({
       id: 3,
@@ -26,6 +30,26 @@ function createMockWorkerClient(
       unlocked: true,
       deviceId: "device-uuid-1234",
       kdf: "pin-argon2id-wasm",
+    }),
+    addVaultSlot: vi.fn().mockResolvedValue({
+      id: 9,
+      type: "vaultSlotsUpdated",
+      slots: [
+        {
+          slotId: "slot-pin-1",
+          kdf: "pin-argon2id-wasm",
+          createdAt: "2026-12-27T12:00:00Z",
+        },
+      ],
+    }),
+    removeVaultSlot: vi.fn().mockResolvedValue({
+      id: 10,
+      type: "vaultSlotsUpdated",
+      slots: [],
+    }),
+    resetVault: vi.fn().mockResolvedValue({
+      id: 11,
+      type: "vaultReset",
     }),
     lockVault: vi.fn().mockResolvedValue({
       id: 4,
@@ -575,5 +599,283 @@ describe("App", () => {
     expect(
       screen.queryByRole("heading", { name: "Save a Passkey for This Device?" }),
     ).toBeNull();
+  });
+
+  it("supports Backup PIN and Authorize Another Passkey actions in the unlocked vault panel", async () => {
+    Object.defineProperty(window, "crossOriginIsolated", {
+      value: true,
+      configurable: true,
+    });
+
+    const user = {
+      id: "user-slots-1",
+      username: "dana_01",
+      tier: "free",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return new Response(JSON.stringify(user), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/v1/auth/passkeys")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/v1/auth/login/start")) {
+        return new Response(
+          JSON.stringify({
+            challenge_id: "chal-auth-slot",
+            publicKey: { challenge: "AQID" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/login/finish")) {
+        return new Response(JSON.stringify(user), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const webauthnMod = await import("./features/auth/webauthn");
+    vi.spyOn(webauthnMod, "getPasskeyCredential").mockResolvedValue({
+      credential: {
+        id: "cred-second-passkey",
+        rawId: "cred-second-passkey",
+        type: "public-key",
+        response: {
+          authenticatorData: "ad",
+          clientDataJSON: "cdj",
+          signature: "sig",
+          userHandle: null,
+        },
+        extensions: {},
+      },
+      prfBytes: new Uint8Array(32).fill(0x77),
+      prfEnabled: true,
+      returnedExtensionKeys: ["prf"],
+      prfRequested: true,
+      prfRetriedWithoutExt: false,
+    });
+
+    const mockClient = createMockWorkerClient({
+      getVaultStatus: vi.fn().mockResolvedValue({
+        id: 2,
+        type: "vaultStatus",
+        initialized: true,
+        unlocked: true,
+        kdf: "webauthn-prf",
+        deviceId: "device-slot-123",
+        slotCount: 1,
+        hasPrfSlot: true,
+        hasPinSlot: false,
+        slots: [
+          {
+            slotId: "slot-prf-1",
+            kdf: "webauthn-prf",
+            credentialId: "cred-first",
+            createdAt: "2026-12-27T12:00:00Z",
+          },
+        ],
+      }),
+      addVaultSlot: vi
+        .fn()
+        .mockResolvedValueOnce({
+          id: 9,
+          type: "vaultSlotsUpdated",
+          slots: [
+            {
+              slotId: "slot-prf-1",
+              kdf: "webauthn-prf",
+              credentialId: "cred-first",
+              createdAt: "2026-12-27T12:00:00Z",
+            },
+            {
+              slotId: "slot-pin-1",
+              kdf: "pin-argon2id-wasm",
+              createdAt: "2026-12-27T12:05:00Z",
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          id: 10,
+          type: "vaultSlotsUpdated",
+          slots: [
+            {
+              slotId: "slot-prf-1",
+              kdf: "webauthn-prf",
+              credentialId: "cred-first",
+              createdAt: "2026-12-27T12:00:00Z",
+            },
+            {
+              slotId: "slot-pin-1",
+              kdf: "pin-argon2id-wasm",
+              createdAt: "2026-12-27T12:05:00Z",
+            },
+            {
+              slotId: "slot-prf-2",
+              kdf: "webauthn-prf",
+              credentialId: "cred-second-passkey",
+              createdAt: "2026-12-27T12:06:00Z",
+            },
+          ],
+        }),
+    });
+
+    render(<App workerClientFactory={() => mockClient} />);
+
+    expect(await screen.findByText("Vault Unlock Methods")).toBeDefined();
+    expect(screen.getByText("Passkey PRF (1)")).toBeDefined();
+
+    // Add Backup Vault PIN.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add / Update Backup Vault PIN" }),
+    );
+    fireEvent.change(screen.getByLabelText("Backup Vault PIN"), {
+      target: { value: "my-backup-pin-123" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirm Backup Vault PIN"), {
+      target: { value: "my-backup-pin-123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save Backup PIN" }));
+
+    expect(
+      await screen.findByText("Backup Vault PIN saved for this browser."),
+    ).toBeDefined();
+    expect(screen.getByText("Backup PIN")).toBeDefined();
+    expect(mockClient.addVaultSlot).toHaveBeenCalledWith({
+      pin: "my-backup-pin-123",
+    });
+
+    // Authorize Another Passkey for Vault.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Authorize Another Passkey for Vault",
+      }),
+    );
+    expect(
+      await screen.findByText("Passkey authorized for this browser's vault."),
+    ).toBeDefined();
+    expect(screen.getByText("Passkey PRF (2)")).toBeDefined();
+  });
+
+  it("disables PIN unlock when only Passkey PRF is configured and resets local vault behind two-step confirmation", async () => {
+    Object.defineProperty(window, "crossOriginIsolated", {
+      value: true,
+      configurable: true,
+    });
+
+    const user = {
+      id: "user-reset-ui",
+      username: "eve_01",
+      tier: "free",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return new Response(JSON.stringify(user), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/api/v1/auth/passkeys")) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const getVaultStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        id: 2,
+        type: "vaultStatus",
+        initialized: true,
+        unlocked: false,
+        kdf: "webauthn-prf",
+        deviceId: null,
+        slotCount: 1,
+        hasPrfSlot: true,
+        hasPinSlot: false,
+        slots: [
+          {
+            slotId: "slot-prf-1",
+            kdf: "webauthn-prf",
+            createdAt: "2026-12-27T12:00:00Z",
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        id: 3,
+        type: "vaultStatus",
+        initialized: false,
+        unlocked: false,
+        kdf: null,
+        deviceId: null,
+        slotCount: 0,
+        hasPrfSlot: false,
+        hasPinSlot: false,
+        slots: [],
+      });
+
+    const mockClient = createMockWorkerClient({ getVaultStatus });
+    render(<App workerClientFactory={() => mockClient} />);
+
+    expect(
+      await screen.findByRole("heading", { name: "Unlock Vault" }),
+    ).toBeDefined();
+
+    // PIN button must be disabled when vault only has Passkey PRF.
+    const pinButton = screen.getByRole("button", {
+      name: "Use Local Vault PIN",
+    }) as HTMLButtonElement;
+    expect(pinButton.disabled).toBe(true);
+
+    // Step 1: open inline reset confirmation.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset Local Device Vault" }),
+    );
+    expect(
+      screen.getByText(/Your account and passkeys remain intact/i),
+    ).toBeDefined();
+
+    // Cancel hides confirmation without resetting.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(mockClient.resetVault).not.toHaveBeenCalled();
+
+    // Step 2: reopen and confirm reset.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset Local Device Vault" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Reset" }));
+
+    expect(
+      await screen.findByText(/Local device vault cleared/i),
+    ).toBeDefined();
+    expect(mockClient.resetVault).toHaveBeenCalledWith({
+      userId: "user-reset-ui",
+    });
+
+    // After reset, vault is uninitialized so PIN button is enabled again.
+    expect(
+      (
+        screen.getByRole("button", {
+          name: "Use Local Vault PIN",
+        }) as HTMLButtonElement
+      ).disabled,
+    ).toBe(false);
   });
 });
