@@ -100,13 +100,39 @@ pub struct DeviceLinkPollResponse {
     pub user: Option<AuthUserResponse>,
 }
 
+/// Encrypted AES-256-GCM key slot stored in `user_vault_slots`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultKeySlotDto {
+    pub slot_id: String,
+    pub kdf: String,
+    pub credential_id: Option<String>,
+    pub salt_b64: String,
+    pub iv_b64: String,
+    pub wrapped_key_b64: String,
+    pub created_at: Option<String>,
+}
+
+/// Response payload returned by `GET /api/v1/vault/slots` and `POST /api/v1/vault/init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSlotsResponse {
+    pub configured: bool,
+    pub slots: Vec<VaultKeySlotDto>,
+}
+
+/// Request payload for `POST /api/v1/vault/init`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InitVaultRequest {
+    pub slots: Vec<VaultKeySlotDto>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         AddPasskeyStartRequest, AuthUserResponse, DeviceLinkApproveRequest, DeviceLinkCodeRequest,
         DeviceLinkInspectRequest, DeviceLinkInspectResponse, DeviceLinkPollRequest,
-        DeviceLinkPollResponse, DeviceLinkStartResponse, HealthResponse, LoginStartRequest,
-        PasskeySummary, ReadinessResponse, RegisterStartRequest,
+        DeviceLinkPollResponse, DeviceLinkStartResponse, HealthResponse, InitVaultRequest,
+        LoginStartRequest, PasskeySummary, ReadinessResponse, RegisterStartRequest,
+        VaultKeySlotDto, VaultSlotsResponse,
     };
 
     #[test]
@@ -303,5 +329,51 @@ mod tests {
         let decoded: DeviceLinkPollResponse =
             serde_json::from_str(&json).expect("deserialize approved poll");
         assert_eq!(decoded, poll_approved);
+    }
+
+    #[test]
+    fn vault_dtos_round_trip_json() {
+        let pin_slot = VaultKeySlotDto {
+            slot_id: "018f0000-0000-7000-8000-000000000010".to_string(),
+            kdf: "pin-argon2id-wasm".to_string(),
+            credential_id: None,
+            salt_b64: "AAAAAAAAAAAAAAAAAAAAAA".to_string(),
+            iv_b64: "BBBBBBBBBBBBBBBB".to_string(),
+            wrapped_key_b64: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+                .to_string(),
+            created_at: Some("2027-01-02T12:00:00Z".to_string()),
+        };
+        let prf_slot = VaultKeySlotDto {
+            slot_id: "018f0000-0000-7000-8000-000000000011".to_string(),
+            kdf: "webauthn-prf".to_string(),
+            credential_id: Some("Y3JlZF9pZF8x".to_string()),
+            salt_b64: "DDDDDDDDDDDDDDDDDDDDDD".to_string(),
+            iv_b64: "EEEEEEEEEEEEEEEE".to_string(),
+            wrapped_key_b64: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+                .to_string(),
+            created_at: None,
+        };
+
+        let slot_json = serde_json::to_string(&pin_slot).expect("serialize VaultKeySlotDto");
+        let slot_decoded: VaultKeySlotDto =
+            serde_json::from_str(&slot_json).expect("deserialize VaultKeySlotDto");
+        assert_eq!(slot_decoded, pin_slot);
+
+        let init_req = InitVaultRequest {
+            slots: vec![pin_slot.clone(), prf_slot.clone()],
+        };
+        let init_json = serde_json::to_string(&init_req).expect("serialize InitVaultRequest");
+        let init_decoded: InitVaultRequest =
+            serde_json::from_str(&init_json).expect("deserialize InitVaultRequest");
+        assert_eq!(init_decoded, init_req);
+
+        let slots_resp = VaultSlotsResponse {
+            configured: true,
+            slots: vec![pin_slot, prf_slot],
+        };
+        let resp_json = serde_json::to_string(&slots_resp).expect("serialize VaultSlotsResponse");
+        let resp_decoded: VaultSlotsResponse =
+            serde_json::from_str(&resp_json).expect("deserialize VaultSlotsResponse");
+        assert_eq!(resp_decoded, slots_resp);
     }
 }
