@@ -2,10 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import {
   SignedOutPanel,
   VaultLockedPanel,
+  VaultSetupPanel,
   VaultUnlockedPanel,
   type AuthBusyStep,
   type AuthMode,
-  type LockedVaultInfo,
   type UnlockedVaultInfo,
 } from "./features/auth/AuthPanel";
 import {
@@ -29,18 +29,21 @@ import {
   addPasskeyStart,
   ApiError,
   getMe,
+  getVaultSlots,
+  initVault,
   loginFinish,
   loginStart,
   logout,
   registerFinish,
   registerStart,
+  upsertVaultSlot,
   type AuthUser,
 } from "./lib/api";
 import {
   createCryptoWorkerClient,
   type CryptoWorkerClient,
 } from "./lib/workerRpc";
-import type { VaultSlotSummary } from "./workers/vault";
+import type { VaultKeySlotDto } from "./workers/vault";
 
 interface HealthResponse {
   status: string;
@@ -62,9 +65,14 @@ type AuthSessionState =
   | { kind: "loading" }
   | { kind: "signedOut" }
   | {
+      kind: "setup";
+      user: AuthUser;
+      notice: string | null;
+    }
+  | {
       kind: "locked";
       user: AuthUser;
-      vault: LockedVaultInfo;
+      slots: VaultKeySlotDto[];
       notice: string | null;
     }
   | {
@@ -80,6 +88,8 @@ export interface AppProps {
 }
 
 const DEFAULT_API_URL = "http://localhost:8080";
+const PIN_BIND_NOTICE =
+  "Enter your Vault PIN once to link this passkey — next time it will unlock automatically.";
 
 function resolveApiBaseUrl(override?: string): string {
   const configured = override ?? import.meta.env.VITE_API_URL ?? DEFAULT_API_URL;
@@ -139,6 +149,21 @@ function toErrorDiagnostics(
   };
 }
 
+function mergeSlot(
+  slots: VaultKeySlotDto[],
+  savedSlot: VaultKeySlotDto,
+): VaultKeySlotDto[] {
+  const filtered = slots.filter(
+    (slot) =>
+      slot.slot_id !== savedSlot.slot_id &&
+      !(
+        savedSlot.credential_id !== null &&
+        slot.credential_id === savedSlot.credential_id
+      ),
+  );
+  return [...filtered, savedSlot];
+}
+
 export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
   const isCrossOriginIsolated = Boolean(window.crossOriginIsolated);
   const workerRef = useRef<CryptoWorkerClient | null>(null);
@@ -153,6 +178,7 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
   const [authBusy, setAuthBusy] = useState(false);
   const [authBusyStep, setAuthBusyStep] = useState<AuthBusyStep | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [pinFocusTrigger, setPinFocusTrigger] = useState(0);
   const [diagnostics, setDiagnostics] = useState<WebAuthnDiagnostics>(
     INITIAL_WEBAUTHN_DIAGNOSTICS,
   );
@@ -200,64 +226,30 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           return;
         }
 
-        if (client) {
-          try {
-            const status = await client.getVaultStatus({ userId: user.id });
-            if (!active) {
-              return;
-            }
-            if (status.unlocked && status.deviceId && status.kdf) {
-              setAuthState({
-                kind: "unlocked",
-                user,
-                vault: {
-                  deviceId: status.deviceId,
-                  kdf: status.kdf,
-                  slotCount: status.slotCount,
-                  hasPrfSlot: status.hasPrfSlot,
-                  hasPinSlot: status.hasPinSlot,
-                  slots: status.slots,
-                },
-                notice: null,
-              });
-              return;
-            }
-            setAuthState({
-              kind: "locked",
-              user,
-              vault: {
-                initialized: status.initialized,
-                kdf: status.kdf,
-                slotCount: status.slotCount,
-                hasPrfSlot: status.hasPrfSlot,
-                hasPinSlot: status.hasPinSlot,
-              },
-              notice: null,
-            });
-            return;
-          } catch {
-            // Fall through to locked view when vault status lookup fails.
-          }
+        const vaultResp = await getVaultSlots();
+        if (!active) {
+          return;
+        }
+
+        if (!vaultResp.configured) {
+          setAuthState({
+            kind: "setup",
+            user,
+            notice: null,
+          });
+          return;
         }
 
         setAuthState({
           kind: "locked",
           user,
-          vault: {
-            initialized: false,
-            kdf: null,
-            slotCount: 0,
-            hasPrfSlot: false,
-            hasPinSlot: false,
-          },
+          slots: vaultResp.slots,
           notice: null,
         });
       } catch {
         if (!active) {
           return;
         }
-        // Treat unauthenticated or offline startup checks as signed out so the
-        // sign-in form remains immediately usable.
         setAuthState({ kind: "signedOut" });
       }
     };
@@ -272,97 +264,68 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
     };
   }, [workerClientFactory]);
 
-  async function refreshLockedVaultInfo(user: AuthUser): Promise<LockedVaultInfo> {
-    const client = workerRef.current;
-    if (!client) {
-      return {
-        initialized: false,
-        kdf: null,
-        slotCount: 0,
-        hasPrfSlot: false,
-        hasPinSlot: false,
-      };
-    }
-    try {
-      const status = await client.getVaultStatus({ userId: user.id });
-      return {
-        initialized: status.initialized,
-        kdf: status.kdf,
-        slotCount: status.slotCount,
-        hasPrfSlot: status.hasPrfSlot,
-        hasPinSlot: status.hasPinSlot,
-      };
-    } catch {
-      return {
-        initialized: false,
-        kdf: null,
-        slotCount: 0,
-        hasPrfSlot: false,
-        hasPinSlot: false,
-      };
-    }
-  }
-
-  function applyUpdatedSlotsToUnlocked(
-    user: AuthUser,
-    prevVault: UnlockedVaultInfo,
-    slots: VaultSlotSummary[],
-    notice: string | null,
-  ) {
-    setAuthState({
-      kind: "unlocked",
-      user,
-      vault: {
-        ...prevVault,
-        slotCount: slots.length,
-        hasPrfSlot: slots.some((slot) => slot.kdf === "webauthn-prf"),
-        hasPinSlot: slots.some(
-          (slot) =>
-            slot.kdf === "pin-argon2id-wasm" ||
-            slot.kdf === "pin-pbkdf2-sha256",
-        ),
-        slots,
-      },
-      notice,
-    });
-  }
-
-  async function unlockWithPrfOrTransition(
+  async function resolveAuthenticatedVault(
     user: AuthUser,
     prfBytes: Uint8Array | null,
     credentialId: string | undefined,
-    fallbackNotice: string,
     latestDiagnostics: WebAuthnDiagnostics,
   ): Promise<void> {
     const client = workerRef.current;
 
+    const vaultResp = await getVaultSlots();
+    if (!vaultResp.configured) {
+      if (prfBytes && client && credentialId) {
+        try {
+          await client.cachePendingRegistrationPrf({
+            userId: user.id,
+            credentialId,
+            prfBytes,
+          });
+        } catch {
+          prfBytes.fill(0);
+        }
+      } else if (prfBytes) {
+        prfBytes.fill(0);
+      }
+      setDiagnostics({ ...latestDiagnostics, step: "done" });
+      setAuthState({ kind: "setup", user, notice: null });
+      return;
+    }
+
     if (prfBytes && client) {
       setDiagnostics({ ...latestDiagnostics, step: "vault_unlock" });
       try {
-        const unlocked = await client.unlockVault({
+        const result = await client.unlockAccountVault({
           userId: user.id,
+          slots: vaultResp.slots,
           prfBytes,
           ...(credentialId !== undefined ? { credentialId } : {}),
         });
-        const status = await client.getVaultStatus({ userId: user.id });
         setDiagnostics({ ...latestDiagnostics, step: "done" });
+        if (result.unlocked && result.deviceId && result.kdf) {
+          setAuthState({
+            kind: "unlocked",
+            user,
+            vault: {
+              deviceId: result.deviceId,
+              kdf: result.kdf,
+              slots: vaultResp.slots,
+            },
+            notice: null,
+          });
+          return;
+        }
+
+        setPinFocusTrigger((prev) => prev + 1);
         setAuthState({
-          kind: "unlocked",
+          kind: "locked",
           user,
-          vault: {
-            deviceId: unlocked.deviceId,
-            kdf: unlocked.kdf,
-            slotCount: status.slotCount,
-            hasPrfSlot: status.hasPrfSlot,
-            hasPinSlot: status.hasPinSlot,
-            slots: status.slots,
-          },
-          notice: null,
+          slots: vaultResp.slots,
+          notice: PIN_BIND_NOTICE,
         });
         return;
       } catch (error: unknown) {
-        const vault = await refreshLockedVaultInfo(user);
-        const message = getErrorMessage(error, "Failed to unlock local vault.");
+        const message = getErrorMessage(error, "Failed to unlock vault.");
         setDiagnostics(
           toErrorDiagnostics(
             { ...latestDiagnostics, step: "vault_unlock" },
@@ -371,7 +334,12 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           ),
         );
         setAuthError(message);
-        setAuthState({ kind: "locked", user, vault, notice: null });
+        setAuthState({
+          kind: "locked",
+          user,
+          slots: vaultResp.slots,
+          notice: null,
+        });
         return;
       }
     }
@@ -380,13 +348,13 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       prfBytes.fill(0);
     }
 
-    const vault = await refreshLockedVaultInfo(user);
     setDiagnostics({ ...latestDiagnostics, step: "done" });
+    setPinFocusTrigger((prev) => prev + 1);
     setAuthState({
       kind: "locked",
       user,
-      vault,
-      notice: client ? fallbackNotice : "Crypto worker is unavailable.",
+      slots: vaultResp.slots,
+      notice: client ? null : "Crypto worker is unavailable.",
     });
   }
 
@@ -435,15 +403,31 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         );
         setAuthMethod("passkey");
         setShowPasskeyPrompt(false);
-        const transferredPrf = prfBytes;
-        prfBytes = null;
-        await unlockWithPrfOrTransition(
+
+        const client = workerRef.current;
+        if (prfBytes && client) {
+          const handedOff = prfBytes;
+          prfBytes = null;
+          try {
+            await client.cachePendingRegistrationPrf({
+              userId: user.id,
+              credentialId: ceremony.credential.id,
+              prfBytes: handedOff,
+            });
+          } catch {
+            handedOff.fill(0);
+          }
+        } else if (prfBytes) {
+          prfBytes.fill(0);
+          prfBytes = null;
+        }
+
+        setDiagnostics({ ...currentDiagnostics, step: "done" });
+        setAuthState({
+          kind: "setup",
           user,
-          transferredPrf,
-          ceremony.credential.id,
-          "Passkey registered. Unlock your vault with your passkey or create a Local Vault PIN.",
-          currentDiagnostics,
-        );
+          notice: null,
+        });
       } else {
         const challenge = await loginStart(trimmedUsername);
         currentDiagnostics = {
@@ -476,11 +460,10 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
         setShowPasskeyPrompt(false);
         const transferredPrf = prfBytes;
         prfBytes = null;
-        await unlockWithPrfOrTransition(
+        await resolveAuthenticatedVault(
           user,
           transferredPrf,
           ceremony.credential.id,
-          "Your authenticator did not return a PRF key. Use a Local Vault PIN to unlock.",
           currentDiagnostics,
         );
       }
@@ -495,6 +478,57 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       if (prfBytes) {
         prfBytes.fill(0);
       }
+      setAuthBusy(false);
+      setAuthBusyStep(null);
+    }
+  }
+
+  async function handleSetupVault(pin: string) {
+    if (authState.kind !== "setup") {
+      return;
+    }
+
+    const client = workerRef.current;
+    if (!client) {
+      setAuthError("Crypto worker is unavailable.");
+      return;
+    }
+
+    const { user } = authState;
+    setAuthBusy(true);
+    setAuthBusyStep("unlocking");
+    setAuthError(null);
+
+    let vaultCreatedInWorker = false;
+    try {
+      const setup = await client.setupAccountVault({
+        userId: user.id,
+        pin,
+      });
+      vaultCreatedInWorker = true;
+      const saved = await initVault(setup.slotsToUpload);
+      setAuthState({
+        kind: "unlocked",
+        user,
+        vault: {
+          deviceId: setup.deviceId,
+          kdf: setup.kdf,
+          slots: saved.slots,
+        },
+        notice: null,
+      });
+    } catch (error: unknown) {
+      if (vaultCreatedInWorker) {
+        try {
+          await client.lockVault();
+        } catch {
+          // Best-effort cleanup so the user can retry cleanly.
+        }
+      }
+      setAuthError(
+        getErrorMessage(error, "Failed to initialize account vault lock."),
+      );
+    } finally {
       setAuthBusy(false);
       setAuthBusyStep(null);
     }
@@ -550,11 +584,10 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       setShowPasskeyPrompt(false);
       const transferredPrf = prfBytes;
       prfBytes = null;
-      await unlockWithPrfOrTransition(
+      await resolveAuthenticatedVault(
         verifiedUser,
         transferredPrf,
         ceremony.credential.id,
-        "No PRF output was returned by this passkey. Use a Local Vault PIN instead.",
         currentDiagnostics,
       );
     } catch (error: unknown) {
@@ -581,154 +614,45 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       return;
     }
 
+    const { user, slots } = authState;
     setAuthBusy(true);
     setAuthBusyStep("unlocking");
     setAuthError(null);
 
     try {
-      const unlocked = await client.unlockVault({
-        userId: authState.user.id,
+      const result = await client.unlockAccountVault({
+        userId: user.id,
+        slots,
         pin,
       });
-      const status = await client.getVaultStatus({ userId: authState.user.id });
+
+      if (!result.unlocked || !result.deviceId || !result.kdf) {
+        setAuthError("Failed to unlock vault with PIN.");
+        return;
+      }
+
+      let updatedSlots = slots;
+      if (result.newPrfSlot) {
+        try {
+          const savedSlot = await upsertVaultSlot(result.newPrfSlot);
+          updatedSlots = mergeSlot(slots, savedSlot);
+        } catch {
+          // Do not block unlock if background passkey slot upload fails.
+        }
+      }
+
       setAuthState({
         kind: "unlocked",
-        user: authState.user,
+        user,
         vault: {
-          deviceId: unlocked.deviceId,
-          kdf: unlocked.kdf,
-          slotCount: status.slotCount,
-          hasPrfSlot: status.hasPrfSlot,
-          hasPinSlot: status.hasPinSlot,
-          slots: status.slots,
+          deviceId: result.deviceId,
+          kdf: result.kdf,
+          slots: updatedSlots,
         },
         notice: null,
       });
     } catch (error: unknown) {
       setAuthError(getErrorMessage(error, "Failed to unlock vault with PIN."));
-    } finally {
-      setAuthBusy(false);
-      setAuthBusyStep(null);
-    }
-  }
-
-  async function handleAuthorizePasskeyForVault() {
-    if (authState.kind !== "unlocked") {
-      return;
-    }
-
-    const client = workerRef.current;
-    if (!client) {
-      setAuthError("Crypto worker is unavailable.");
-      return;
-    }
-
-    const { user, vault } = authState;
-    setAuthBusy(true);
-    setAuthBusyStep("contacting");
-    setAuthError(null);
-
-    let prfBytes: Uint8Array | null = null;
-    try {
-      const challenge = await loginStart(user.username);
-      setAuthBusyStep("waiting-passkey");
-      const ceremony = await getPasskeyCredential(challenge.publicKey);
-      prfBytes = ceremony.prfBytes;
-      setAuthBusyStep("verifying");
-
-      await loginFinish(challenge.challenge_id, ceremony.credential);
-      if (!prfBytes) {
-        setAuthError(
-          "This passkey did not return PRF output, so it cannot be bound to the local vault.",
-        );
-        return;
-      }
-
-      const handedOff = prfBytes;
-      prfBytes = null;
-      const updated = await client.addVaultSlot({
-        prfBytes: handedOff,
-        credentialId: ceremony.credential.id,
-      });
-      applyUpdatedSlotsToUnlocked(
-        user,
-        vault,
-        updated.slots,
-        "Passkey authorized for this browser's vault.",
-      );
-    } catch (error: unknown) {
-      setAuthError(
-        getErrorMessage(error, "Failed to authorize passkey for vault."),
-      );
-    } finally {
-      if (prfBytes) {
-        prfBytes.fill(0);
-      }
-      setAuthBusy(false);
-      setAuthBusyStep(null);
-    }
-  }
-
-  async function handleSaveBackupPin(pin: string) {
-    if (authState.kind !== "unlocked") {
-      return;
-    }
-
-    const client = workerRef.current;
-    if (!client) {
-      setAuthError("Crypto worker is unavailable.");
-      return;
-    }
-
-    const { user, vault } = authState;
-    setAuthBusy(true);
-    setAuthBusyStep("unlocking");
-    setAuthError(null);
-
-    try {
-      const updated = await client.addVaultSlot({ pin });
-      applyUpdatedSlotsToUnlocked(
-        user,
-        vault,
-        updated.slots,
-        "Backup Vault PIN saved for this browser.",
-      );
-    } catch (error: unknown) {
-      setAuthError(getErrorMessage(error, "Failed to save Backup Vault PIN."));
-    } finally {
-      setAuthBusy(false);
-      setAuthBusyStep(null);
-    }
-  }
-
-  async function handleResetVault() {
-    if (authState.kind !== "locked") {
-      return;
-    }
-
-    const client = workerRef.current;
-    if (!client) {
-      setAuthError("Crypto worker is unavailable.");
-      return;
-    }
-
-    const { user } = authState;
-    setAuthBusy(true);
-    setAuthBusyStep("locking");
-    setAuthError(null);
-
-    try {
-      await client.resetVault({ userId: user.id });
-      const vault = await refreshLockedVaultInfo(user);
-      setAuthState({
-        kind: "locked",
-        user,
-        vault,
-        notice:
-          "Local device vault cleared. Unlock with your passkey or create a new Local Vault PIN to initialize fresh device keys.",
-      });
-    } catch (error: unknown) {
-      setAuthError(getErrorMessage(error, "Failed to reset local vault."));
     } finally {
       setAuthBusy(false);
       setAuthBusyStep(null);
@@ -751,15 +675,21 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
     }
 
     try {
-      const updated = await client.addVaultSlot({
+      const bound = await client.bindPasskeyToUnlockedVault({
         prfBytes: payload.prfBytes,
         credentialId: payload.credentialId,
       });
-      applyUpdatedSlotsToUnlocked(
-        authState.user,
-        authState.vault,
-        updated.slots,
-        "New passkey authorized for this browser's vault.",
+      const savedSlot = await upsertVaultSlot(bound.slot);
+      setAuthState((prev) =>
+        prev.kind === "unlocked"
+          ? {
+              ...prev,
+              vault: {
+                ...prev.vault,
+                slots: mergeSlot(prev.vault.slots, savedSlot),
+              },
+            }
+          : prev,
       );
       return true;
     } catch {
@@ -769,26 +699,19 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
   }
 
   async function handlePasskeyRemoved(credentialId: string): Promise<void> {
-    if (authState.kind !== "unlocked") {
-      return;
-    }
-
-    const client = workerRef.current;
-    if (!client) {
-      return;
-    }
-
-    try {
-      const updated = await client.removeVaultSlot({ credentialId });
-      applyUpdatedSlotsToUnlocked(
-        authState.user,
-        authState.vault,
-        updated.slots,
-        null,
-      );
-    } catch {
-      // Ignore if the removed passkey wasn't bound or was the last remaining slot.
-    }
+    setAuthState((prev) =>
+      prev.kind === "unlocked"
+        ? {
+            ...prev,
+            vault: {
+              ...prev.vault,
+              slots: prev.vault.slots.filter(
+                (slot) => slot.credential_id !== credentialId,
+              ),
+            },
+          }
+        : prev,
+    );
   }
 
   async function handleLockVault() {
@@ -796,17 +719,26 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       return;
     }
 
+    const { user, vault } = authState;
     setAuthBusy(true);
     setAuthBusyStep("locking");
     setAuthError(null);
 
     try {
       await workerRef.current?.lockVault();
-      const vault = await refreshLockedVaultInfo(authState.user);
+      let slots = vault.slots;
+      try {
+        const refreshed = await getVaultSlots();
+        if (refreshed.configured) {
+          slots = refreshed.slots;
+        }
+      } catch {
+        // Keep current slots if refresh fails while offline.
+      }
       setAuthState({
         kind: "locked",
-        user: authState.user,
-        vault,
+        user,
+        slots,
         notice: "Vault locked. Local keys cleared from worker memory.",
       });
     } catch (error: unknown) {
@@ -872,6 +804,14 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
       setShowPasskeyPrompt(false);
       setAuthMethod("passkey");
       setPasskeyRefreshKey((prev) => prev + 1);
+      if (authState.kind === "unlocked" && prfBytes) {
+        const handedOff = prfBytes;
+        prfBytes = null;
+        await handlePasskeyAdded({
+          credentialId: created.credential_id,
+          prfBytes: handedOff,
+        });
+      }
       setPromptNotice(`Passkey "${created.label}" saved for this device.`);
     } catch (err: unknown) {
       if (isInvalidStateError(err)) {
@@ -947,33 +887,55 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           onSubmitPasskey={handlePasskeyAuth}
           onLinked={(user) => {
             void (async () => {
-              const vault = await refreshLockedVaultInfo(user);
               setAuthError(null);
               setAuthMethod("device-link");
               setPromptLabel(detectDefaultDeviceLabel());
               setPromptError(null);
               setPromptNotice(null);
               setShowPasskeyPrompt(true);
-              setAuthState({
-                kind: "locked",
-                user,
-                vault,
-                notice:
-                  "Device linked. Save a passkey for this browser or unlock your local vault.",
-              });
+              try {
+                const vaultResp = await getVaultSlots();
+                if (!vaultResp.configured) {
+                  setAuthState({
+                    kind: "setup",
+                    user,
+                    notice: null,
+                  });
+                  return;
+                }
+                setAuthState({
+                  kind: "locked",
+                  user,
+                  slots: vaultResp.slots,
+                  notice:
+                    "Device linked. Save a passkey for this browser or unlock your vault.",
+                });
+              } catch {
+                setAuthState({
+                  kind: "locked",
+                  user,
+                  slots: [],
+                  notice:
+                    "Device linked. Save a passkey for this browser or unlock your vault.",
+                });
+              }
             })();
           }}
         />
       )}
 
-      {(authState.kind === "locked" || authState.kind === "unlocked") &&
+      {(authState.kind === "setup" ||
+        authState.kind === "locked" ||
+        authState.kind === "unlocked") &&
         promptNotice && (
           <p className="api-status api-status-ok" role="status">
             {promptNotice}
           </p>
         )}
 
-      {(authState.kind === "locked" || authState.kind === "unlocked") &&
+      {(authState.kind === "setup" ||
+        authState.kind === "locked" ||
+        authState.kind === "unlocked") &&
         showPasskeyPrompt && (
           <section
             className="panel prompt-panel"
@@ -1035,19 +997,29 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
           </section>
         )}
 
+      {authState.kind === "setup" && (
+        <VaultSetupPanel
+          user={authState.user}
+          busy={authBusy}
+          error={authError}
+          notice={authState.notice}
+          onSetupVault={handleSetupVault}
+          onLogout={handleLogout}
+        />
+      )}
+
       {authState.kind === "locked" && (
         <>
           <VaultLockedPanel
             user={authState.user}
-            vaultInfo={authState.vault}
             busy={authBusy}
             busyStep={authBusyStep}
             error={authError}
             notice={authState.notice}
+            pinFocusTrigger={pinFocusTrigger}
             diagnostics={diagnostics}
             onUnlockWithPasskey={handleUnlockWithPasskey}
             onUnlockWithPin={handleUnlockWithPin}
-            onResetVault={handleResetVault}
             onLogout={handleLogout}
           />
           <DevicesAndPasskeysPanel
@@ -1066,8 +1038,6 @@ export function App({ workerClientFactory, apiBaseUrl }: AppProps) {
             busy={authBusy}
             error={authError}
             notice={authState.notice}
-            onAuthorizePasskey={handleAuthorizePasskeyForVault}
-            onSaveBackupPin={handleSaveBackupPin}
             onLockVault={handleLockVault}
             onLogout={handleLogout}
           />

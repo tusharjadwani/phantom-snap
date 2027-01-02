@@ -1,48 +1,57 @@
 import cryptoWorkerUrl from "../workers/crypto.worker.ts?worker&url";
 import type {
   CryptoWorkerResponse,
+  WorkerAccountVaultSetupResponse,
+  WorkerAccountVaultUnlockResponse,
   WorkerDevicePublicKeysResponse,
   WorkerKeyPackagesGeneratedResponse,
   WorkerMediaDecryptedResponse,
   WorkerMediaEncryptedResponse,
+  WorkerPasskeyBoundResponse,
+  WorkerPendingPrfCachedResponse,
   WorkerPongResponse,
   WorkerVaultLockedResponse,
-  WorkerVaultResetResponse,
-  WorkerVaultSlotsUpdatedResponse,
-  WorkerVaultStatusResponse,
-  WorkerVaultUnlockedResponse,
 } from "../workers/crypto.worker";
+import type { VaultKeySlotDto } from "../workers/vault";
 import { toTrustedWorkerUrl } from "./trustedTypes";
 
 export type {
+  WorkerAccountVaultSetupResponse,
+  WorkerAccountVaultUnlockResponse,
   WorkerDevicePublicKeysResponse,
   WorkerKeyPackagesGeneratedResponse,
   WorkerMediaDecryptedResponse,
   WorkerMediaEncryptedResponse,
+  WorkerPasskeyBoundResponse,
+  WorkerPendingPrfCachedResponse,
   WorkerPongResponse,
   WorkerVaultLockedResponse,
-  WorkerVaultResetResponse,
-  WorkerVaultSlotsUpdatedResponse,
-  WorkerVaultStatusResponse,
-  WorkerVaultUnlockedResponse,
 };
 
-export interface UnlockVaultParams {
+export interface CachePendingRegistrationPrfParams {
   userId: string;
+  credentialId: string;
+  prfBytes: Uint8Array;
+}
+
+export interface SetupAccountVaultParams {
+  userId: string;
+  pin: string;
+  prfBytes?: Uint8Array;
+  credentialId?: string;
+}
+
+export interface UnlockAccountVaultParams {
+  userId: string;
+  slots: VaultKeySlotDto[];
   prfBytes?: Uint8Array;
   credentialId?: string;
   pin?: string;
 }
 
-export interface AddVaultSlotParams {
-  prfBytes?: Uint8Array;
-  credentialId?: string;
-  pin?: string;
-}
-
-export interface RemoveVaultSlotParams {
-  slotId?: string;
-  credentialId?: string;
+export interface BindPasskeyParams {
+  prfBytes: Uint8Array;
+  credentialId: string;
 }
 
 export interface EncryptMediaParams {
@@ -60,26 +69,22 @@ export interface DecryptMediaParams {
 
 export interface CryptoWorkerClient {
   ping: (timeoutMs?: number) => Promise<WorkerPongResponse>;
-  getVaultStatus: (
-    params: { userId: string },
+  cachePendingRegistrationPrf: (
+    params: CachePendingRegistrationPrfParams,
     timeoutMs?: number,
-  ) => Promise<WorkerVaultStatusResponse>;
-  unlockVault: (
-    params: UnlockVaultParams,
+  ) => Promise<WorkerPendingPrfCachedResponse>;
+  setupAccountVault: (
+    params: SetupAccountVaultParams,
     timeoutMs?: number,
-  ) => Promise<WorkerVaultUnlockedResponse>;
-  addVaultSlot: (
-    params: AddVaultSlotParams,
+  ) => Promise<WorkerAccountVaultSetupResponse>;
+  unlockAccountVault: (
+    params: UnlockAccountVaultParams,
     timeoutMs?: number,
-  ) => Promise<WorkerVaultSlotsUpdatedResponse>;
-  removeVaultSlot: (
-    params: RemoveVaultSlotParams,
+  ) => Promise<WorkerAccountVaultUnlockResponse>;
+  bindPasskeyToUnlockedVault: (
+    params: BindPasskeyParams,
     timeoutMs?: number,
-  ) => Promise<WorkerVaultSlotsUpdatedResponse>;
-  resetVault: (
-    params: { userId: string },
-    timeoutMs?: number,
-  ) => Promise<WorkerVaultResetResponse>;
+  ) => Promise<WorkerPasskeyBoundResponse>;
   lockVault: (timeoutMs?: number) => Promise<WorkerVaultLockedResponse>;
   getDevicePublicKeys: (
     timeoutMs?: number,
@@ -226,39 +231,49 @@ export function createCryptoWorkerClient(
       );
     },
 
-    getVaultStatus(
-      params: { userId: string },
+    cachePendingRegistrationPrf(
+      params: CachePendingRegistrationPrfParams,
       timeoutMs = DEFAULT_VAULT_TIMEOUT_MS,
-    ): Promise<WorkerVaultStatusResponse> {
-      return sendRequest<WorkerVaultStatusResponse>(
-        (id) => ({
-          message: { id, type: "getVaultStatus", userId: params.userId },
-        }),
-        "vaultStatus",
+    ): Promise<WorkerPendingPrfCachedResponse> {
+      return sendRequest<WorkerPendingPrfCachedResponse>(
+        (id) => {
+          const transferable = prepareTransferableBytes(params.prfBytes, true);
+          return {
+            message: {
+              id,
+              type: "cachePendingRegistrationPrf",
+              userId: params.userId,
+              credentialId: params.credentialId,
+              prfBytes: transferable,
+            },
+            transfer: [transferable.buffer],
+          };
+        },
+        "pendingPrfCached",
         timeoutMs,
-        "Vault status request timed out",
+        "Caching registration PRF timed out",
       );
     },
 
-    unlockVault(
-      params: UnlockVaultParams,
+    setupAccountVault(
+      params: SetupAccountVaultParams,
       timeoutMs = DEFAULT_VAULT_TIMEOUT_MS,
-    ): Promise<WorkerVaultUnlockedResponse> {
-      return sendRequest<WorkerVaultUnlockedResponse>(
+    ): Promise<WorkerAccountVaultSetupResponse> {
+      return sendRequest<WorkerAccountVaultSetupResponse>(
         (id) => {
           if (params.prfBytes) {
             const transferable = prepareTransferableBytes(params.prfBytes, true);
             return {
               message: {
                 id,
-                type: "unlockVault",
+                type: "setupAccountVault",
                 userId: params.userId,
+                pin: params.pin,
                 prfBytes: transferable,
                 ...(params.credentialId !== undefined
                   ? { credentialId: params.credentialId }
                   : {}),
               },
-              // Detach raw PRF key material from the main UI thread immediately.
               transfer: [transferable.buffer],
             };
           }
@@ -266,30 +281,32 @@ export function createCryptoWorkerClient(
           return {
             message: {
               id,
-              type: "unlockVault",
+              type: "setupAccountVault",
               userId: params.userId,
               pin: params.pin,
             },
           };
         },
-        "vaultUnlocked",
+        "accountVaultSetup",
         timeoutMs,
-        "Vault unlock timed out",
+        "Account vault setup timed out",
       );
     },
 
-    addVaultSlot(
-      params: AddVaultSlotParams,
+    unlockAccountVault(
+      params: UnlockAccountVaultParams,
       timeoutMs = DEFAULT_VAULT_TIMEOUT_MS,
-    ): Promise<WorkerVaultSlotsUpdatedResponse> {
-      return sendRequest<WorkerVaultSlotsUpdatedResponse>(
+    ): Promise<WorkerAccountVaultUnlockResponse> {
+      return sendRequest<WorkerAccountVaultUnlockResponse>(
         (id) => {
           if (params.prfBytes) {
             const transferable = prepareTransferableBytes(params.prfBytes, true);
             return {
               message: {
                 id,
-                type: "addVaultSlot",
+                type: "unlockAccountVault",
+                userId: params.userId,
+                slots: params.slots,
                 prfBytes: transferable,
                 ...(params.credentialId !== undefined
                   ? { credentialId: params.credentialId }
@@ -302,53 +319,39 @@ export function createCryptoWorkerClient(
           return {
             message: {
               id,
-              type: "addVaultSlot",
+              type: "unlockAccountVault",
+              userId: params.userId,
+              slots: params.slots,
               pin: params.pin,
             },
           };
         },
-        "vaultSlotsUpdated",
+        "accountVaultUnlockResult",
         timeoutMs,
-        "Adding vault unlock method timed out",
+        "Account vault unlock timed out",
       );
     },
 
-    removeVaultSlot(
-      params: RemoveVaultSlotParams,
+    bindPasskeyToUnlockedVault(
+      params: BindPasskeyParams,
       timeoutMs = DEFAULT_VAULT_TIMEOUT_MS,
-    ): Promise<WorkerVaultSlotsUpdatedResponse> {
-      return sendRequest<WorkerVaultSlotsUpdatedResponse>(
-        (id) => ({
-          message: {
-            id,
-            type: "removeVaultSlot",
-            ...(params.slotId !== undefined ? { slotId: params.slotId } : {}),
-            ...(params.credentialId !== undefined
-              ? { credentialId: params.credentialId }
-              : {}),
-          },
-        }),
-        "vaultSlotsUpdated",
+    ): Promise<WorkerPasskeyBoundResponse> {
+      return sendRequest<WorkerPasskeyBoundResponse>(
+        (id) => {
+          const transferable = prepareTransferableBytes(params.prfBytes, true);
+          return {
+            message: {
+              id,
+              type: "bindPasskeyToUnlockedVault",
+              prfBytes: transferable,
+              credentialId: params.credentialId,
+            },
+            transfer: [transferable.buffer],
+          };
+        },
+        "passkeyBound",
         timeoutMs,
-        "Removing vault unlock method timed out",
-      );
-    },
-
-    resetVault(
-      params: { userId: string },
-      timeoutMs = DEFAULT_VAULT_TIMEOUT_MS,
-    ): Promise<WorkerVaultResetResponse> {
-      return sendRequest<WorkerVaultResetResponse>(
-        (id) => ({
-          message: {
-            id,
-            type: "resetVault",
-            userId: params.userId,
-          },
-        }),
-        "vaultReset",
-        timeoutMs,
-        "Vault reset timed out",
+        "Binding passkey to vault timed out",
       );
     },
 

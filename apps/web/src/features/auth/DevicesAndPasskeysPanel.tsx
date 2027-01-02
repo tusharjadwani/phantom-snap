@@ -345,31 +345,15 @@ export function DevicesAndPasskeysPanel({
       setPasskeys((prev) => [...prev, created]);
       setPasskeyLabel(detectDefaultDeviceLabel());
 
-      if (vaultUnlocked) {
-        if (prfBytes && onPasskeyAdded) {
-          const handedOff = prfBytes;
-          prfBytes = null;
-          const bound = await onPasskeyAdded({
-            credentialId: created.credential_id,
-            prfBytes: handedOff,
-          });
-          if (bound) {
-            setPasskeyNotice(
-              `Added passkey "${created.label}" and authorized it for this browser's vault.`,
-            );
-          } else {
-            setPasskeyNotice(
-              "Passkey saved. To unlock this browser's vault with it before removing older passkeys, click 'Authorize Another Passkey for Vault' above.",
-            );
-          }
-        } else {
-          setPasskeyNotice(
-            "Passkey saved. To unlock this browser's vault with it before removing older passkeys, click 'Authorize Another Passkey for Vault' above.",
-          );
-        }
-      } else {
-        setPasskeyNotice(`Added passkey "${created.label}".`);
+      if (vaultUnlocked && prfBytes && onPasskeyAdded) {
+        const handedOff = prfBytes;
+        prfBytes = null;
+        await onPasskeyAdded({
+          credentialId: created.credential_id,
+          prfBytes: handedOff,
+        });
       }
+      setPasskeyNotice(`Added passkey "${created.label}".`);
     } catch (err: unknown) {
       if (isInvalidStateError(err)) {
         setPasskeyError(

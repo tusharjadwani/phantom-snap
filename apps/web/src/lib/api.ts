@@ -258,3 +258,38 @@ export function deletePasskey(credentialId: string): Promise<void> {
     { method: "DELETE" },
   );
 }
+
+export interface VaultKeySlotDto {
+  slot_id: string;
+  kdf: "pin-argon2id-wasm" | "webauthn-prf";
+  credential_id: string | null;
+  salt_b64: string;
+  iv_b64: string;
+  wrapped_key_b64: string;
+  created_at: string | null;
+}
+
+export interface VaultSlotsResponse {
+  configured: boolean;
+  slots: VaultKeySlotDto[];
+}
+
+export function getVaultSlots(): Promise<VaultSlotsResponse> {
+  return apiRequest<VaultSlotsResponse>("/api/v1/vault/slots", {
+    method: "GET",
+  });
+}
+
+export function initVault(slots: VaultKeySlotDto[]): Promise<VaultSlotsResponse> {
+  return apiRequest<VaultSlotsResponse>("/api/v1/vault/init", {
+    method: "POST",
+    body: { slots },
+  });
+}
+
+export function upsertVaultSlot(slot: VaultKeySlotDto): Promise<VaultKeySlotDto> {
+  return apiRequest<VaultKeySlotDto>("/api/v1/vault/slots", {
+    method: "POST",
+    body: slot,
+  });
+}

@@ -13,7 +13,7 @@ use tower::ServiceExt;
 
 const TRUSTED_ORIGIN: &str = "https://phantom-snap.pages.dev";
 
-const EXPECTED_TABLES: [&str; 13] = [
+const EXPECTED_TABLES: [&str; 14] = [
     "users",
     "passkey_credentials",
     "devices",
@@ -27,15 +27,18 @@ const EXPECTED_TABLES: [&str; 13] = [
     "push_subscriptions",
     "key_transparency_log",
     "abuse_reports",
+    "user_vault_slots",
 ];
 
-const EXPECTED_INDEXES: [&str; 6] = [
+const EXPECTED_INDEXES: [&str; 8] = [
     "idx_key_packages_device_unconsumed",
     "idx_mls_messages_group_epoch",
     "idx_mls_messages_expires_at",
     "idx_snap_blobs_recipient_unviewed",
     "idx_sessions_expires_at",
     "idx_friendships_addressee_status",
+    "idx_user_vault_slots_one_pin",
+    "idx_user_vault_slots_unique_cred",
 ];
 
 fn database_url_or_fail_in_ci() -> Option<String> {

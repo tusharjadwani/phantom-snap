@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod db;
+pub mod vault;
 
 use auth::{auth_router, AuthConfig, ChallengeStore, DeviceLinkStore};
 use axum::extract::State;
@@ -12,6 +13,7 @@ use std::env;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::warn;
+use vault::vault_router;
 
 pub const DEFAULT_ALLOWED_ORIGIN: &str = "http://localhost:5173";
 pub const DEFAULT_PORT: u16 = 8080;
@@ -86,6 +88,7 @@ pub fn build_router_with_auth(
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
     let mount_auth = db.is_some() && auth.is_some();
+    let mount_vault = db.is_some();
     let state = AppState {
         db,
         auth,
@@ -99,6 +102,9 @@ pub fn build_router_with_auth(
 
     if mount_auth {
         router = router.nest("/api/v1/auth", auth_router());
+    }
+    if mount_vault {
+        router = router.nest("/api/v1/vault", vault_router());
     }
 
     Ok(router

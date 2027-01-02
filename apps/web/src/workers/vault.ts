@@ -1,7 +1,4 @@
-export type VaultKdf =
-  | "webauthn-prf"
-  | "pin-argon2id-wasm"
-  | "pin-pbkdf2-sha256";
+export type VaultKdf = "webauthn-prf" | "pin-argon2id-wasm";
 
 export type Argon2idKdfAdapter = (
   password: Uint8Array,
@@ -12,90 +9,91 @@ export interface VaultEngineOptions {
   deriveArgon2idKey?: Argon2idKdfAdapter;
 }
 
-export interface VaultKeySlot {
-  slotId: string;
+/** Wire DTO matching `shared_proto::VaultKeySlotDto`. */
+export interface VaultKeySlotDto {
+  slot_id: string;
   kdf: VaultKdf;
-  credentialId?: string;
-  salt: Uint8Array<ArrayBuffer>;
-  iterations?: number;
-  iv: Uint8Array<ArrayBuffer>;
-  wrappedKey: Uint8Array<ArrayBuffer>;
-  createdAt: string;
+  credential_id: string | null;
+  salt_b64: string;
+  iv_b64: string;
+  wrapped_key_b64: string;
+  created_at: string | null;
 }
-
-export interface VaultSlotSummary {
-  slotId: string;
-  kdf: VaultKdf;
-  credentialId?: string;
-  createdAt: string;
-}
-
-export interface VaultMetaV1 {
-  version?: 1;
-  userId: string;
-  kdf: VaultKdf;
-  salt: Uint8Array<ArrayBuffer>;
-  iterations?: number;
-  createdAt: string;
-}
-
-export interface VaultMetaV2 {
-  version: 2;
-  userId: string;
-  createdAt: string;
-  slots: VaultKeySlot[];
-}
-
-export type VaultMetaRecord = VaultMetaV1 | VaultMetaV2;
 
 export interface VaultStateRecord {
-  version: 1;
+  version: 2;
   iv: Uint8Array<ArrayBuffer>;
   ciphertext: Uint8Array<ArrayBuffer>;
 }
 
 export interface VaultStore {
-  getMeta: (userId: string) => Promise<VaultMetaRecord | undefined>;
-  putMeta: (record: VaultMetaRecord) => Promise<void>;
-  deleteMeta: (userId: string) => Promise<void>;
   getState: (stateKey: string) => Promise<VaultStateRecord | undefined>;
   putState: (stateKey: string, record: VaultStateRecord) => Promise<void>;
-  deleteStatePrefix: (prefix: string) => Promise<void>;
 }
 
-export interface VaultStatusResult {
-  initialized: boolean;
-  unlocked: boolean;
-  kdf: VaultKdf | null;
-  deviceId: string | null;
-  slotCount: number;
-  hasPrfSlot: boolean;
-  hasPinSlot: boolean;
-  slots: VaultSlotSummary[];
-}
-
-export interface UnlockVaultInput {
+export interface SetupAccountVaultInput {
   userId: string;
+  pin: string;
   prfBytes?: Uint8Array;
   credentialId?: string;
-  pin?: string;
 }
 
-export interface UnlockVaultResult {
-  unlocked: true;
+export interface SetupAccountVaultResult {
   deviceId: string;
   kdf: VaultKdf;
+  slotsToUpload: VaultKeySlotDto[];
 }
 
-export interface AddVaultSlotInput {
+export interface UnlockAccountVaultInput {
+  userId: string;
+  slots: VaultKeySlotDto[];
   prfBytes?: Uint8Array;
   credentialId?: string;
   pin?: string;
 }
 
-export interface RemoveVaultSlotInput {
-  slotId?: string;
-  credentialId?: string;
+export type UnlockAccountVaultResult =
+  | {
+      unlocked: true;
+      deviceId: string;
+      kdf: VaultKdf;
+      newPrfSlot: VaultKeySlotDto | null;
+    }
+  | {
+      unlocked: false;
+      needsPinToBindPasskey: true;
+    };
+
+export interface BindPasskeyInput {
+  prfBytes: Uint8Array;
+  credentialId: string;
+}
+
+export interface CachePendingRegistrationPrfInput {
+  userId: string;
+  credentialId: string;
+  prfBytes: Uint8Array;
+}
+
+export interface VaultEngine {
+  setupAccountVault: (
+    input: SetupAccountVaultInput,
+  ) => Promise<SetupAccountVaultResult>;
+  unlockAccountVault: (
+    input: UnlockAccountVaultInput,
+  ) => Promise<UnlockAccountVaultResult>;
+  bindPasskeyToUnlockedVault: (
+    input: BindPasskeyInput,
+  ) => Promise<VaultKeySlotDto>;
+  cachePendingRegistrationPrf: (
+    input: CachePendingRegistrationPrfInput,
+  ) => void;
+  lockVault: () => void;
+  isUnlocked: (userId?: string) => boolean;
+  getDeviceId: () => string | null;
+  getActiveKdf: () => VaultKdf | null;
+  writeState: (recordKey: string, plaintext: Uint8Array) => Promise<void>;
+  readState: (recordKey: string) => Promise<Uint8Array<ArrayBuffer> | null>;
 }
 
 interface CanaryPayload {
@@ -105,20 +103,33 @@ interface CanaryPayload {
   createdAt: string;
 }
 
+interface PendingPrfBind {
+  userId: string;
+  credentialId: string | null;
+  prfBytes: Uint8Array<ArrayBuffer>;
+}
+
+interface UnlockedSession {
+  userId: string;
+  deviceId: string;
+  vaultKey: CryptoKey;
+  activeKdf: VaultKdf;
+  activeSlot: VaultKeySlotDto;
+  activeSlotKek: CryptoKey;
+}
+
 const DB_NAME = "phantom_snap_vault";
-const DB_VERSION = 1;
-const STORE_META = "vault_meta";
-const STORE_STATE = "vault_state";
+const DB_VERSION = 2;
+const STORE_STATE_V2 = "vault_state_v2";
 
 const PRF_KEY_BYTES = 32;
-const VMK_BYTES = 32;
+const AMK_BYTES = 32;
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
+const WRAPPED_KEY_BYTES = 48;
 const MIN_PIN_LENGTH = 8;
-const PIN_PBKDF2_ITERATIONS = 600_000;
 const HKDF_INFO = "phantom-snap-vault-wrap-v1";
-const VAULT_CANARY_MAGIC = "vault-canary-v1";
-const MLS_STATE_RECORD_KEY = "mls_state";
+const VAULT_CANARY_MAGIC = "vault-canary-v2";
 
 function toStandaloneBytes(source: Uint8Array): Uint8Array<ArrayBuffer> {
   const copy = new Uint8Array(new ArrayBuffer(source.byteLength));
@@ -133,48 +144,39 @@ function getCrypto(): Crypto {
   return globalThis.crypto;
 }
 
-function isPinKdf(kdf: VaultKdf): boolean {
-  return kdf === "pin-argon2id-wasm" || kdf === "pin-pbkdf2-sha256";
+export function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const chunk = bytes.subarray(offset, offset + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
-function isVaultMetaV2(meta: VaultMetaRecord): meta is VaultMetaV2 {
-  return (
-    "version" in meta &&
-    meta.version === 2 &&
-    Array.isArray((meta as VaultMetaV2).slots)
-  );
-}
-
-function toSlotSummary(slot: VaultKeySlot): VaultSlotSummary {
-  return {
-    slotId: slot.slotId,
-    kdf: slot.kdf,
-    ...(slot.credentialId !== undefined
-      ? { credentialId: slot.credentialId }
-      : {}),
-    createdAt: slot.createdAt,
-  };
+export function base64UrlToBytes(raw: string): Uint8Array<ArrayBuffer> {
+  const normalized = raw.trim().replace(/-/g, "+").replace(/_/g, "/");
+  const paddingLength = (4 - (normalized.length % 4)) % 4;
+  const padded = normalized + "=".repeat(paddingLength);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 function canaryStateKey(userId: string): string {
   return `${userId}:canary`;
 }
 
-function buildLegacyV1Aad(
-  userId: string,
-  kdf: VaultKdf,
-  recordKey: string,
-): Uint8Array<ArrayBuffer> {
-  const encoded = new TextEncoder().encode(`${userId}:${kdf}:${recordKey}`);
-  return toStandaloneBytes(encoded);
-}
-
-function buildV2StateAad(
+function buildStateAad(
   userId: string,
   recordKey: string,
 ): Uint8Array<ArrayBuffer> {
-  const encoded = new TextEncoder().encode(`${userId}:v2:${recordKey}`);
-  return toStandaloneBytes(encoded);
+  return toStandaloneBytes(
+    new TextEncoder().encode(`${userId}:v2:${recordKey}`),
+  );
 }
 
 function buildSlotAad(
@@ -182,11 +184,12 @@ function buildSlotAad(
   slotId: string,
   kdf: VaultKdf,
 ): Uint8Array<ArrayBuffer> {
-  const encoded = new TextEncoder().encode(`${userId}:slot:${slotId}:${kdf}`);
-  return toStandaloneBytes(encoded);
+  return toStandaloneBytes(
+    new TextEncoder().encode(`${userId}:slot:${slotId}:${kdf}`),
+  );
 }
 
-async function derivePrfWrappingKey(
+async function derivePrfKek(
   prfBytes: Uint8Array,
   salt: Uint8Array<ArrayBuffer>,
 ): Promise<CryptoKey> {
@@ -227,58 +230,13 @@ async function derivePrfWrappingKey(
   }
 }
 
-async function derivePinWrappingKey(
-  pin: string,
-  salt: Uint8Array<ArrayBuffer>,
-  iterations: number,
-): Promise<CryptoKey> {
-  if (pin.length < MIN_PIN_LENGTH) {
-    throw new Error(
-      `Local Vault PIN must be at least ${MIN_PIN_LENGTH} characters`,
-    );
-  }
-
-  const cryptoApi = getCrypto();
-  const pinBytes = toStandaloneBytes(new TextEncoder().encode(pin));
-
-  try {
-    const baseKey = await cryptoApi.subtle.importKey(
-      "raw",
-      pinBytes,
-      "PBKDF2",
-      false,
-      ["deriveKey"],
-    );
-
-    return await cryptoApi.subtle.deriveKey(
-      {
-        name: "PBKDF2",
-        hash: "SHA-256",
-        salt,
-        iterations,
-      },
-      baseKey,
-      {
-        name: "AES-GCM",
-        length: 256,
-      },
-      false,
-      ["encrypt", "decrypt"],
-    );
-  } finally {
-    pinBytes.fill(0);
-  }
-}
-
-async function derivePinArgon2idWrappingKey(
+async function derivePinArgon2idKek(
   pin: string,
   salt: Uint8Array<ArrayBuffer>,
   deriveArgon2idKey: Argon2idKdfAdapter,
 ): Promise<CryptoKey> {
   if (pin.length < MIN_PIN_LENGTH) {
-    throw new Error(
-      `Local Vault PIN must be at least ${MIN_PIN_LENGTH} characters`,
-    );
+    throw new Error(`Vault PIN must be at least ${MIN_PIN_LENGTH} characters.`);
   }
 
   const cryptoApi = getCrypto();
@@ -312,14 +270,16 @@ async function derivePinArgon2idWrappingKey(
   }
 }
 
-async function importVmkKey(rawVmk: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
-  if (rawVmk.byteLength !== VMK_BYTES) {
-    throw new Error(`Expected ${VMK_BYTES}-byte vault master key`);
+async function importAmkKey(
+  rawAmk: Uint8Array<ArrayBuffer>,
+): Promise<CryptoKey> {
+  if (rawAmk.byteLength !== AMK_BYTES) {
+    throw new Error(`Expected ${AMK_BYTES}-byte account master key`);
   }
   const cryptoApi = getCrypto();
   return cryptoApi.subtle.importKey(
     "raw",
-    rawVmk,
+    rawAmk,
     {
       name: "AES-GCM",
       length: 256,
@@ -329,17 +289,16 @@ async function importVmkKey(rawVmk: Uint8Array<ArrayBuffer>): Promise<CryptoKey>
   );
 }
 
-async function wrapVmk(
-  slotKek: CryptoKey,
-  rawVmk: Uint8Array<ArrayBuffer>,
+async function createWrappedSlot(
   userId: string,
-  slotId: string,
   kdf: VaultKdf,
-): Promise<{
-  iv: Uint8Array<ArrayBuffer>;
-  wrappedKey: Uint8Array<ArrayBuffer>;
-}> {
+  slotKek: CryptoKey,
+  salt: Uint8Array<ArrayBuffer>,
+  rawAmk: Uint8Array<ArrayBuffer>,
+  credentialId: string | null,
+): Promise<VaultKeySlotDto> {
   const cryptoApi = getCrypto();
+  const slotId = cryptoApi.randomUUID();
   const iv = new Uint8Array(new ArrayBuffer(IV_BYTES));
   cryptoApi.getRandomValues(iv);
   const aad = buildSlotAad(userId, slotId, kdf);
@@ -350,23 +309,32 @@ async function wrapVmk(
       additionalData: aad,
     },
     slotKek,
-    rawVmk,
+    rawAmk,
   );
+  const wrappedBytes = new Uint8Array(wrappedBuf);
+  if (wrappedBytes.byteLength !== WRAPPED_KEY_BYTES) {
+    throw new Error("Wrapped account master key has unexpected length");
+  }
   return {
-    iv,
-    wrappedKey: new Uint8Array(wrappedBuf),
+    slot_id: slotId,
+    kdf,
+    credential_id: credentialId,
+    salt_b64: bytesToBase64Url(salt),
+    iv_b64: bytesToBase64Url(iv),
+    wrapped_key_b64: bytesToBase64Url(wrappedBytes),
+    created_at: new Date().toISOString(),
   };
 }
 
-async function unwrapVmk(
+async function unwrapAmk(
   slotKek: CryptoKey,
-  slot: VaultKeySlot,
+  slot: VaultKeySlotDto,
   userId: string,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const cryptoApi = getCrypto();
-  const iv = toStandaloneBytes(slot.iv);
-  const wrappedKey = toStandaloneBytes(slot.wrappedKey);
-  const aad = buildSlotAad(userId, slot.slotId, slot.kdf);
+  const iv = base64UrlToBytes(slot.iv_b64);
+  const wrappedKey = base64UrlToBytes(slot.wrapped_key_b64);
+  const aad = buildSlotAad(userId, slot.slot_id, slot.kdf);
   const unwrappedBuf = await cryptoApi.subtle.decrypt(
     {
       name: "AES-GCM",
@@ -376,12 +344,12 @@ async function unwrapVmk(
     slotKek,
     wrappedKey,
   );
-  const rawVmk = new Uint8Array(unwrappedBuf);
-  if (rawVmk.byteLength !== VMK_BYTES) {
-    rawVmk.fill(0);
-    throw new Error("Unwrapped vault master key has unexpected length");
+  const rawAmk = new Uint8Array(unwrappedBuf);
+  if (rawAmk.byteLength !== AMK_BYTES) {
+    rawAmk.fill(0);
+    throw new Error("Unwrapped account master key has unexpected length");
   }
-  return rawVmk;
+  return rawAmk;
 }
 
 async function encryptRecord(
@@ -406,7 +374,7 @@ async function encryptRecord(
     );
 
     return {
-      version: 1,
+      version: 2,
       iv,
       ciphertext: new Uint8Array(ciphertextBuf),
     };
@@ -437,12 +405,13 @@ async function decryptRecord(
   return new Uint8Array(plaintextBuf);
 }
 
-function parseCanary(decryptedBytes: Uint8Array<ArrayBuffer>, userId: string): CanaryPayload {
-  let parsedCanary: CanaryPayload;
+function parseCanary(
+  decryptedBytes: Uint8Array<ArrayBuffer>,
+  userId: string,
+): CanaryPayload {
+  let parsed: CanaryPayload;
   try {
-    parsedCanary = JSON.parse(
-      new TextDecoder().decode(decryptedBytes),
-    ) as CanaryPayload;
+    parsed = JSON.parse(new TextDecoder().decode(decryptedBytes)) as CanaryPayload;
   } catch {
     throw new Error("Vault canary payload is corrupted");
   } finally {
@@ -450,15 +419,15 @@ function parseCanary(decryptedBytes: Uint8Array<ArrayBuffer>, userId: string): C
   }
 
   if (
-    parsedCanary.magic !== VAULT_CANARY_MAGIC ||
-    parsedCanary.userId !== userId ||
-    typeof parsedCanary.deviceId !== "string" ||
-    parsedCanary.deviceId.length === 0
+    parsed.magic !== VAULT_CANARY_MAGIC ||
+    parsed.userId !== userId ||
+    typeof parsed.deviceId !== "string" ||
+    parsed.deviceId.length === 0
   ) {
     throw new Error("Vault canary verification failed");
   }
 
-  return parsedCanary;
+  return parsed;
 }
 
 function openVaultDatabase(): Promise<IDBDatabase> {
@@ -467,11 +436,8 @@ function openVaultDatabase(): Promise<IDBDatabase> {
 
     request.onupgradeneeded = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_META)) {
-        db.createObjectStore(STORE_META, { keyPath: "userId" });
-      }
-      if (!db.objectStoreNames.contains(STORE_STATE)) {
-        db.createObjectStore(STORE_STATE);
+      if (!db.objectStoreNames.contains(STORE_STATE_V2)) {
+        db.createObjectStore(STORE_STATE_V2);
       }
     };
 
@@ -523,99 +489,21 @@ export function createIndexedDbVaultStore(): VaultStore {
   };
 
   return {
-    async getMeta(userId: string): Promise<VaultMetaRecord | undefined> {
-      const db = await getDb();
-      const tx = db.transaction(STORE_META, "readonly");
-      const store = tx.objectStore(STORE_META);
-      return idbRequestToPromise<VaultMetaRecord | undefined>(
-        store.get(userId),
-      );
-    },
-    async putMeta(record: VaultMetaRecord): Promise<void> {
-      const db = await getDb();
-      const tx = db.transaction(STORE_META, "readwrite");
-      const store = tx.objectStore(STORE_META);
-      await putAndWaitForCommit(tx, () => store.put(record));
-    },
-    async deleteMeta(userId: string): Promise<void> {
-      const db = await getDb();
-      const tx = db.transaction(STORE_META, "readwrite");
-      const store = tx.objectStore(STORE_META);
-      await putAndWaitForCommit(tx, () => store.delete(userId));
-    },
     async getState(stateKey: string): Promise<VaultStateRecord | undefined> {
       const db = await getDb();
-      const tx = db.transaction(STORE_STATE, "readonly");
-      const store = tx.objectStore(STORE_STATE);
+      const tx = db.transaction(STORE_STATE_V2, "readonly");
+      const store = tx.objectStore(STORE_STATE_V2);
       return idbRequestToPromise<VaultStateRecord | undefined>(
         store.get(stateKey),
       );
     },
     async putState(stateKey: string, record: VaultStateRecord): Promise<void> {
       const db = await getDb();
-      const tx = db.transaction(STORE_STATE, "readwrite");
-      const store = tx.objectStore(STORE_STATE);
+      const tx = db.transaction(STORE_STATE_V2, "readwrite");
+      const store = tx.objectStore(STORE_STATE_V2);
       await putAndWaitForCommit(tx, () => store.put(record, stateKey));
     },
-    async deleteStatePrefix(prefix: string): Promise<void> {
-      const db = await getDb();
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(STORE_STATE, "readwrite");
-        const store = tx.objectStore(STORE_STATE);
-        const range = IDBKeyRange.bound(prefix, `${prefix}\uffff`);
-        const cursorRequest = store.openCursor(range);
-        let requestError: DOMException | null = null;
-
-        tx.oncomplete = () => resolve();
-        tx.onerror = () =>
-          reject(
-            tx.error ??
-              requestError ??
-              new Error("IndexedDB delete prefix transaction failed"),
-          );
-        tx.onabort = () =>
-          reject(
-            tx.error ??
-              requestError ??
-              new Error("IndexedDB delete prefix transaction aborted"),
-          );
-
-        cursorRequest.onerror = () => {
-          requestError = cursorRequest.error;
-        };
-        cursorRequest.onsuccess = () => {
-          const cursor = cursorRequest.result;
-          if (!cursor) {
-            return;
-          }
-          if (typeof cursor.key === "string" && cursor.key.startsWith(prefix)) {
-            cursor.delete();
-          }
-          cursor.continue();
-        };
-      });
-    },
   };
-}
-
-export interface VaultEngine {
-  getVaultStatus: (userId: string) => Promise<VaultStatusResult>;
-  unlockVault: (input: UnlockVaultInput) => Promise<UnlockVaultResult>;
-  addVaultSlot: (input: AddVaultSlotInput) => Promise<VaultSlotSummary[]>;
-  removeVaultSlot: (input: RemoveVaultSlotInput) => Promise<VaultSlotSummary[]>;
-  resetVault: (userId: string) => Promise<void>;
-  lockVault: () => void;
-  writeState: (recordKey: string, plaintext: Uint8Array) => Promise<void>;
-  readState: (recordKey: string) => Promise<Uint8Array<ArrayBuffer> | null>;
-}
-
-interface UnlockedSession {
-  userId: string;
-  kdf: VaultKdf;
-  deviceId: string;
-  vaultKey: CryptoKey;
-  activeSlotId: string;
-  activeSlotKek: CryptoKey;
 }
 
 export function createVaultEngine(
@@ -623,627 +511,410 @@ export function createVaultEngine(
   options: VaultEngineOptions = {},
 ): VaultEngine {
   let unlockedSession: UnlockedSession | null = null;
+  let pendingPrfBind: PendingPrfBind | null = null;
 
-  async function deriveWrappingKey(
-    kdf: VaultKdf,
-    salt: Uint8Array<ArrayBuffer>,
-    input: { prfBytes?: Uint8Array; pin?: string },
-    iterations?: number,
-  ): Promise<CryptoKey> {
-    if (kdf === "webauthn-prf") {
-      if (!input.prfBytes) {
-        throw new Error("WebAuthn PRF output is required to unlock this vault");
-      }
-      return derivePrfWrappingKey(input.prfBytes, salt);
+  function clearPendingPrfBind(): void {
+    if (pendingPrfBind) {
+      pendingPrfBind.prfBytes.fill(0);
+      pendingPrfBind = null;
+    }
+  }
+
+  function requireArgon2id(): Argon2idKdfAdapter {
+    if (!options.deriveArgon2idKey) {
+      throw new Error("Argon2id WASM KDF adapter is required");
+    }
+    return options.deriveArgon2idKey;
+  }
+
+  async function ensureLocalCanary(
+    userId: string,
+    vaultKey: CryptoKey,
+  ): Promise<string> {
+    const key = canaryStateKey(userId);
+    const aad = buildStateAad(userId, key);
+    const existing = await store.getState(key);
+
+    if (existing) {
+      const decrypted = await decryptRecord(vaultKey, existing, aad);
+      const parsed = parseCanary(decrypted, userId);
+      return parsed.deviceId;
     }
 
-    if (typeof input.pin !== "string") {
-      throw new Error("Local Vault PIN is required to unlock this vault");
-    }
-
-    if (kdf === "pin-argon2id-wasm") {
-      if (!options.deriveArgon2idKey) {
-        throw new Error(
-          "Argon2id WASM KDF adapter is required to unlock this vault",
-        );
-      }
-      return derivePinArgon2idWrappingKey(
-        input.pin,
-        salt,
-        options.deriveArgon2idKey,
-      );
-    }
-
-    return derivePinWrappingKey(
-      input.pin,
-      salt,
-      iterations ?? PIN_PBKDF2_ITERATIONS,
+    const cryptoApi = getCrypto();
+    const deviceId = cryptoApi.randomUUID();
+    const canaryBytes = new TextEncoder().encode(
+      JSON.stringify({
+        magic: VAULT_CANARY_MAGIC,
+        userId,
+        deviceId,
+        createdAt: new Date().toISOString(),
+      } satisfies CanaryPayload),
     );
+    try {
+      const encryptedCanary = await encryptRecord(vaultKey, canaryBytes, aad);
+      await store.putState(key, encryptedCanary);
+      return deviceId;
+    } finally {
+      canaryBytes.fill(0);
+    }
   }
 
   return {
-    async getVaultStatus(userId: string): Promise<VaultStatusResult> {
-      const normalizedUserId = userId.trim();
-      if (!normalizedUserId) {
-        throw new Error("userId is required");
+    cachePendingRegistrationPrf(input: CachePendingRegistrationPrfInput): void {
+      const copy = toStandaloneBytes(input.prfBytes);
+      input.prfBytes.fill(0);
+      clearPendingPrfBind();
+
+      const userId = input.userId.trim();
+      const credentialId = input.credentialId.trim();
+      if (!userId || !credentialId || copy.byteLength !== PRF_KEY_BYTES) {
+        copy.fill(0);
+        return;
       }
 
-      const meta = await store.getMeta(normalizedUserId);
-      const isUnlockedForUser =
-        unlockedSession !== null && unlockedSession.userId === normalizedUserId;
-
-      if (!meta) {
-        return {
-          initialized: false,
-          unlocked: false,
-          kdf: null,
-          deviceId: null,
-          slotCount: 0,
-          hasPrfSlot: false,
-          hasPinSlot: false,
-          slots: [],
-        };
-      }
-
-      if (isVaultMetaV2(meta)) {
-        const summaries = meta.slots.map(toSlotSummary);
-        const hasPrfSlot = meta.slots.some((slot) => slot.kdf === "webauthn-prf");
-        const hasPinSlot = meta.slots.some((slot) => isPinKdf(slot.kdf));
-        return {
-          initialized: true,
-          unlocked: isUnlockedForUser,
-          kdf: isUnlockedForUser
-            ? unlockedSession!.kdf
-            : (meta.slots[0]?.kdf ?? null),
-          deviceId: isUnlockedForUser ? unlockedSession!.deviceId : null,
-          slotCount: meta.slots.length,
-          hasPrfSlot,
-          hasPinSlot,
-          slots: summaries,
-        };
-      }
-
-      return {
-        initialized: true,
-        unlocked: isUnlockedForUser,
-        kdf: meta.kdf,
-        deviceId: isUnlockedForUser ? unlockedSession!.deviceId : null,
-        slotCount: 1,
-        hasPrfSlot: meta.kdf === "webauthn-prf",
-        hasPinSlot: isPinKdf(meta.kdf),
-        slots: [
-          {
-            slotId: "legacy-v1",
-            kdf: meta.kdf,
-            createdAt: meta.createdAt,
-          },
-        ],
+      pendingPrfBind = {
+        userId,
+        credentialId,
+        prfBytes: copy,
       };
     },
 
-    async unlockVault(input: UnlockVaultInput): Promise<UnlockVaultResult> {
-      // Clear any previous in-memory session immediately so a failed unlock
-      // attempt cannot leave another user's vault unlocked.
+    async setupAccountVault(
+      input: SetupAccountVaultInput,
+    ): Promise<SetupAccountVaultResult> {
       unlockedSession = null;
-
       const userId = input.userId.trim();
-      if (!userId) {
-        input.prfBytes?.fill(0);
-        throw new Error("userId is required");
-      }
-
-      const hasPrf = input.prfBytes !== undefined;
-      const hasPin = input.pin !== undefined;
-      if (hasPrf === hasPin) {
-        input.prfBytes?.fill(0);
-        throw new Error("Provide either WebAuthn PRF bytes or a Local Vault PIN");
-      }
-
-      const prfCopy = input.prfBytes ? toStandaloneBytes(input.prfBytes) : undefined;
+      const callerPrf = input.prfBytes
+        ? toStandaloneBytes(input.prfBytes)
+        : null;
       if (input.prfBytes) {
-        // Zeroize caller-owned buffer immediately after copying into worker transient buffer.
         input.prfBytes.fill(0);
       }
 
+      const rawAmk = new Uint8Array(new ArrayBuffer(AMK_BYTES));
+      let activePrfCopy: Uint8Array<ArrayBuffer> | null = null;
+      let activeCredentialId: string | null = null;
+
       try {
-        const requestedKdf: VaultKdf = hasPrf
-          ? "webauthn-prf"
-          : options.deriveArgon2idKey
-            ? "pin-argon2id-wasm"
-            : "pin-pbkdf2-sha256";
-
-        const existingMeta = await store.getMeta(userId);
-        const canaryKey = canaryStateKey(userId);
-
-        // Case 1: New v2 vault creation.
-        if (!existingMeta) {
-          const cryptoApi = getCrypto();
-          const salt = new Uint8Array(new ArrayBuffer(SALT_BYTES));
-          cryptoApi.getRandomValues(salt);
-          const iterations =
-            requestedKdf === "pin-pbkdf2-sha256"
-              ? PIN_PBKDF2_ITERATIONS
-              : undefined;
-
-          const slotKek = await deriveWrappingKey(
-            requestedKdf,
-            salt,
-            { prfBytes: prfCopy, pin: input.pin },
-            iterations,
+        if (!userId) {
+          throw new Error("userId is required");
+        }
+        if (input.pin.length < MIN_PIN_LENGTH) {
+          throw new Error(
+            `Vault PIN must be at least ${MIN_PIN_LENGTH} characters.`,
           );
-
-          const rawVmk = new Uint8Array(new ArrayBuffer(VMK_BYTES));
-          cryptoApi.getRandomValues(rawVmk);
-          const createdAt = new Date().toISOString();
-          const slotId = cryptoApi.randomUUID();
-          const deviceId = cryptoApi.randomUUID();
-          const canaryBytes = new TextEncoder().encode(
-            JSON.stringify({
-              magic: VAULT_CANARY_MAGIC,
-              userId,
-              deviceId,
-              createdAt,
-            } satisfies CanaryPayload),
-          );
-
-          try {
-            const vaultKey = await importVmkKey(rawVmk);
-            const { iv, wrappedKey } = await wrapVmk(
-              slotKek,
-              rawVmk,
-              userId,
-              slotId,
-              requestedKdf,
-            );
-            const canaryAad = buildV2StateAad(userId, canaryKey);
-            const encryptedCanary = await encryptRecord(
-              vaultKey,
-              canaryBytes,
-              canaryAad,
-            );
-
-            const initialSlot: VaultKeySlot = {
-              slotId,
-              kdf: requestedKdf,
-              ...(requestedKdf === "webauthn-prf" &&
-              input.credentialId !== undefined
-                ? { credentialId: input.credentialId }
-                : {}),
-              salt,
-              ...(iterations !== undefined ? { iterations } : {}),
-              iv,
-              wrappedKey,
-              createdAt,
-            };
-
-            const metaRecord: VaultMetaV2 = {
-              version: 2,
-              userId,
-              createdAt,
-              slots: [initialSlot],
-            };
-
-            await store.putState(canaryKey, encryptedCanary);
-            await store.putMeta(metaRecord);
-
-            unlockedSession = {
-              userId,
-              kdf: requestedKdf,
-              deviceId,
-              vaultKey,
-              activeSlotId: slotId,
-              activeSlotKek: slotKek,
-            };
-            return { unlocked: true, deviceId, kdf: requestedKdf };
-          } finally {
-            rawVmk.fill(0);
-            canaryBytes.fill(0);
-          }
         }
 
-        const encryptedCanary = await store.getState(canaryKey);
-        if (!encryptedCanary) {
-          throw new Error("Vault canary record is missing");
+        if (callerPrf && input.credentialId?.trim()) {
+          activePrfCopy = callerPrf;
+          activeCredentialId = input.credentialId.trim();
+          clearPendingPrfBind();
+        } else if (
+          pendingPrfBind &&
+          pendingPrfBind.userId === userId &&
+          pendingPrfBind.credentialId
+        ) {
+          activePrfCopy = toStandaloneBytes(pendingPrfBind.prfBytes);
+          activeCredentialId = pendingPrfBind.credentialId;
+          clearPendingPrfBind();
+        } else {
+          clearPendingPrfBind();
         }
 
-        // Case 2: Existing v2 multi-slot vault.
-        if (isVaultMetaV2(existingMeta)) {
-          const matchingSlots = existingMeta.slots.filter((slot) =>
-            hasPrf ? slot.kdf === "webauthn-prf" : isPinKdf(slot.kdf),
+        const cryptoApi = getCrypto();
+        cryptoApi.getRandomValues(rawAmk);
+
+        const pinSalt = new Uint8Array(new ArrayBuffer(SALT_BYTES));
+        cryptoApi.getRandomValues(pinSalt);
+        const pinKek = await derivePinArgon2idKek(
+          input.pin,
+          pinSalt,
+          requireArgon2id(),
+        );
+        const pinSlot = await createWrappedSlot(
+          userId,
+          "pin-argon2id-wasm",
+          pinKek,
+          pinSalt,
+          rawAmk,
+          null,
+        );
+
+        const slotsToUpload: VaultKeySlotDto[] = [pinSlot];
+        let activeKdf: VaultKdf = "pin-argon2id-wasm";
+        let activeSlot: VaultKeySlotDto = pinSlot;
+        let activeSlotKek: CryptoKey = pinKek;
+
+        if (activePrfCopy && activeCredentialId) {
+          const prfSalt = new Uint8Array(new ArrayBuffer(SALT_BYTES));
+          cryptoApi.getRandomValues(prfSalt);
+          const prfKek = await derivePrfKek(activePrfCopy, prfSalt);
+          const prfSlot = await createWrappedSlot(
+            userId,
+            "webauthn-prf",
+            prfKek,
+            prfSalt,
+            rawAmk,
+            activeCredentialId,
           );
+          slotsToUpload.push(prfSlot);
+          activeKdf = "webauthn-prf";
+          activeSlot = prfSlot;
+          activeSlotKek = prfKek;
+        }
 
-          if (matchingSlots.length === 0) {
-            throw new Error(
-              hasPrf
-                ? "This vault does not have a WebAuthn PRF unlock slot. Unlock with your Local Vault PIN."
-                : "This vault is sealed with WebAuthn PRF and has no Backup PIN. Unlock with your passkey.",
-            );
-          }
+        const vaultKey = await importAmkKey(rawAmk);
+        const key = canaryStateKey(userId);
+        const aad = buildStateAad(userId, key);
+        const deviceId = cryptoApi.randomUUID();
+        const canaryBytes = new TextEncoder().encode(
+          JSON.stringify({
+            magic: VAULT_CANARY_MAGIC,
+            userId,
+            deviceId,
+            createdAt: new Date().toISOString(),
+          } satisfies CanaryPayload),
+        );
 
-          let orderedSlots = matchingSlots;
-          if (hasPrf && input.credentialId) {
-            const preferred = matchingSlots.filter(
-              (slot) => slot.credentialId === input.credentialId,
+        try {
+          const encryptedCanary = await encryptRecord(vaultKey, canaryBytes, aad);
+          await store.putState(key, encryptedCanary);
+        } finally {
+          canaryBytes.fill(0);
+        }
+
+        unlockedSession = {
+          userId,
+          deviceId,
+          vaultKey,
+          activeKdf,
+          activeSlot,
+          activeSlotKek,
+        };
+
+        return {
+          deviceId,
+          kdf: activeKdf,
+          slotsToUpload,
+        };
+      } finally {
+        rawAmk.fill(0);
+        callerPrf?.fill(0);
+        activePrfCopy?.fill(0);
+      }
+    },
+
+    async unlockAccountVault(
+      input: UnlockAccountVaultInput,
+    ): Promise<UnlockAccountVaultResult> {
+      unlockedSession = null;
+
+      const userId = input.userId.trim();
+      const hasPrf = input.prfBytes !== undefined;
+      const hasPin = input.pin !== undefined;
+      const prfCopy = input.prfBytes ? toStandaloneBytes(input.prfBytes) : null;
+      if (input.prfBytes) {
+        input.prfBytes.fill(0);
+      }
+
+      let rawAmk: Uint8Array<ArrayBuffer> | null = null;
+      try {
+        if (!userId) {
+          throw new Error("userId is required");
+        }
+        if (hasPrf === hasPin) {
+          throw new Error("Provide either WebAuthn PRF bytes or a Vault PIN");
+        }
+
+        if (hasPrf && prfCopy) {
+          const prfSlots = input.slots.filter(
+            (slot) => slot.kdf === "webauthn-prf",
+          );
+          let orderedSlots = prfSlots;
+          if (input.credentialId) {
+            const preferred = prfSlots.filter(
+              (slot) => slot.credential_id === input.credentialId,
             );
             if (preferred.length > 0) {
-              const others = matchingSlots.filter(
-                (slot) => slot.credentialId !== input.credentialId,
+              const others = prfSlots.filter(
+                (slot) => slot.credential_id !== input.credentialId,
               );
               orderedSlots = [...preferred, ...others];
             }
           }
 
-          const canaryAad = buildV2StateAad(userId, canaryKey);
           for (const slot of orderedSlots) {
-            const salt = toStandaloneBytes(slot.salt);
-            const candidateKek = await deriveWrappingKey(
-              slot.kdf,
-              salt,
-              { prfBytes: prfCopy, pin: input.pin },
-              slot.iterations,
-            );
-
-            let rawVmk: Uint8Array<ArrayBuffer> | null = null;
             try {
-              rawVmk = await unwrapVmk(candidateKek, slot, userId);
-              const vaultKey = await importVmkKey(rawVmk);
-              const decryptedCanary = await decryptRecord(
-                vaultKey,
-                encryptedCanary,
-                canaryAad,
-              );
-              const parsedCanary = parseCanary(decryptedCanary, userId);
+              const salt = base64UrlToBytes(slot.salt_b64);
+              const candidateKek = await derivePrfKek(prfCopy, salt);
+              rawAmk = await unwrapAmk(candidateKek, slot, userId);
+              const vaultKey = await importAmkKey(rawAmk);
+              const deviceId = await ensureLocalCanary(userId, vaultKey);
 
+              clearPendingPrfBind();
               unlockedSession = {
                 userId,
-                kdf: slot.kdf,
-                deviceId: parsedCanary.deviceId,
+                deviceId,
                 vaultKey,
-                activeSlotId: slot.slotId,
+                activeKdf: "webauthn-prf",
+                activeSlot: slot,
                 activeSlotKek: candidateKek,
               };
+
               return {
                 unlocked: true,
-                deviceId: parsedCanary.deviceId,
-                kdf: slot.kdf,
+                deviceId,
+                kdf: "webauthn-prf",
+                newPrfSlot: null,
               };
             } catch {
-              // Try next matching slot.
-            } finally {
-              rawVmk?.fill(0);
+              rawAmk?.fill(0);
+              rawAmk = null;
             }
           }
 
-          throw new Error(
-            hasPrf
-              ? "Passkey PRF output did not match this vault."
-              : "Incorrect Local Vault PIN.",
-          );
-        }
-
-        // Case 3: Legacy v1 vault -> verify and transparently migrate to v2.
-        const modeMismatch = hasPrf
-          ? existingMeta.kdf !== "webauthn-prf"
-          : !isPinKdf(existingMeta.kdf);
-        if (modeMismatch) {
-          throw new Error(
-            existingMeta.kdf === "webauthn-prf"
-              ? "This vault is sealed with WebAuthn PRF. Unlock with your passkey."
-              : "This vault is sealed with a Local Vault PIN. Unlock with your PIN.",
-          );
-        }
-
-        const salt = toStandaloneBytes(existingMeta.salt);
-        const candidateKek = await deriveWrappingKey(
-          existingMeta.kdf,
-          salt,
-          { prfBytes: prfCopy, pin: input.pin },
-          existingMeta.iterations,
-        );
-
-        let decryptedBytes: Uint8Array<ArrayBuffer>;
-        try {
-          const legacyCanaryAad = buildLegacyV1Aad(
+          // No matching PRF slot yet — hold PRF bytes in RAM only so the next
+          // PIN unlock can silently bind this passkey.
+          clearPendingPrfBind();
+          pendingPrfBind = {
             userId,
-            existingMeta.kdf,
-            canaryKey,
-          );
-          decryptedBytes = await decryptRecord(
-            candidateKek,
-            encryptedCanary,
-            legacyCanaryAad,
-          );
-        } catch {
-          throw new Error(
-            existingMeta.kdf === "webauthn-prf"
-              ? "Passkey PRF output did not match this vault."
-              : "Incorrect Local Vault PIN.",
-          );
-        }
-
-        const parsedCanary = parseCanary(decryptedBytes, userId);
-
-        const mlsKey = `${userId}:${MLS_STATE_RECORD_KEY}`;
-        const legacyMlsRecord = await store.getState(mlsKey);
-        let mlsPlaintext: Uint8Array<ArrayBuffer> | null = null;
-        const cryptoApi = getCrypto();
-        const rawVmk = new Uint8Array(new ArrayBuffer(VMK_BYTES));
-        cryptoApi.getRandomValues(rawVmk);
-        const migratedCanaryBytes = new TextEncoder().encode(
-          JSON.stringify(parsedCanary),
-        );
-
-        try {
-          if (legacyMlsRecord) {
-            const legacyMlsAad = buildLegacyV1Aad(
-              userId,
-              existingMeta.kdf,
-              mlsKey,
-            );
-            mlsPlaintext = await decryptRecord(
-              candidateKek,
-              legacyMlsRecord,
-              legacyMlsAad,
-            );
-          }
-
-          const vaultKey = await importVmkKey(rawVmk);
-          const slotId = cryptoApi.randomUUID();
-          const { iv, wrappedKey } = await wrapVmk(
-            candidateKek,
-            rawVmk,
-            userId,
-            slotId,
-            existingMeta.kdf,
-          );
-
-          const v2CanaryAad = buildV2StateAad(userId, canaryKey);
-          const reencryptedCanary = await encryptRecord(
-            vaultKey,
-            migratedCanaryBytes,
-            v2CanaryAad,
-          );
-
-          await store.putState(canaryKey, reencryptedCanary);
-
-          if (mlsPlaintext) {
-            const v2MlsAad = buildV2StateAad(userId, mlsKey);
-            const reencryptedMls = await encryptRecord(
-              vaultKey,
-              mlsPlaintext,
-              v2MlsAad,
-            );
-            await store.putState(mlsKey, reencryptedMls);
-          }
-
-          const initialSlot: VaultKeySlot = {
-            slotId,
-            kdf: existingMeta.kdf,
-            ...(existingMeta.kdf === "webauthn-prf" &&
-            input.credentialId !== undefined
-              ? { credentialId: input.credentialId }
-              : {}),
-            salt,
-            ...(existingMeta.iterations !== undefined
-              ? { iterations: existingMeta.iterations }
-              : {}),
-            iv,
-            wrappedKey,
-            createdAt: existingMeta.createdAt,
+            credentialId: input.credentialId?.trim() || null,
+            prfBytes: toStandaloneBytes(prfCopy),
           };
-
-          const migratedMeta: VaultMetaV2 = {
-            version: 2,
-            userId,
-            createdAt: existingMeta.createdAt,
-            slots: [initialSlot],
-          };
-
-          await store.putMeta(migratedMeta);
-
-          unlockedSession = {
-            userId,
-            kdf: existingMeta.kdf,
-            deviceId: parsedCanary.deviceId,
-            vaultKey,
-            activeSlotId: slotId,
-            activeSlotKek: candidateKek,
-          };
-
           return {
-            unlocked: true,
-            deviceId: parsedCanary.deviceId,
-            kdf: existingMeta.kdf,
+            unlocked: false,
+            needsPinToBindPasskey: true,
           };
-        } finally {
-          rawVmk.fill(0);
-          migratedCanaryBytes.fill(0);
-          mlsPlaintext?.fill(0);
         }
+
+        // PIN unlock path.
+        const pinSlot = input.slots.find(
+          (slot) => slot.kdf === "pin-argon2id-wasm",
+        );
+        if (!pinSlot) {
+          throw new Error("Account Vault PIN slot is missing.");
+        }
+
+        const pinSalt = base64UrlToBytes(pinSlot.salt_b64);
+        const pinKek = await derivePinArgon2idKek(
+          input.pin!,
+          pinSalt,
+          requireArgon2id(),
+        );
+
+        try {
+          rawAmk = await unwrapAmk(pinKek, pinSlot, userId);
+        } catch {
+          throw new Error("Incorrect Vault PIN.");
+        }
+
+        let newPrfSlot: VaultKeySlotDto | null = null;
+        if (
+          pendingPrfBind &&
+          pendingPrfBind.userId === userId &&
+          pendingPrfBind.credentialId
+        ) {
+          try {
+            const prfSalt = new Uint8Array(new ArrayBuffer(SALT_BYTES));
+            getCrypto().getRandomValues(prfSalt);
+            const prfKek = await derivePrfKek(pendingPrfBind.prfBytes, prfSalt);
+            newPrfSlot = await createWrappedSlot(
+              userId,
+              "webauthn-prf",
+              prfKek,
+              prfSalt,
+              rawAmk,
+              pendingPrfBind.credentialId,
+            );
+          } finally {
+            clearPendingPrfBind();
+          }
+        }
+
+        const vaultKey = await importAmkKey(rawAmk);
+        const deviceId = await ensureLocalCanary(userId, vaultKey);
+
+        unlockedSession = {
+          userId,
+          deviceId,
+          vaultKey,
+          activeKdf: "pin-argon2id-wasm",
+          activeSlot: pinSlot,
+          activeSlotKek: pinKek,
+        };
+
+        return {
+          unlocked: true,
+          deviceId,
+          kdf: "pin-argon2id-wasm",
+          newPrfSlot,
+        };
       } finally {
+        rawAmk?.fill(0);
         prfCopy?.fill(0);
       }
     },
 
-    async addVaultSlot(input: AddVaultSlotInput): Promise<VaultSlotSummary[]> {
-      const hasPrf = input.prfBytes !== undefined;
-      const hasPin = input.pin !== undefined;
-      const prfCopy = input.prfBytes ? toStandaloneBytes(input.prfBytes) : undefined;
-      if (input.prfBytes) {
-        input.prfBytes.fill(0);
-      }
+    async bindPasskeyToUnlockedVault(
+      input: BindPasskeyInput,
+    ): Promise<VaultKeySlotDto> {
+      const prfCopy = toStandaloneBytes(input.prfBytes);
+      input.prfBytes.fill(0);
+      let rawAmk: Uint8Array<ArrayBuffer> | null = null;
 
-      let rawVmk: Uint8Array<ArrayBuffer> | null = null;
       try {
         if (!unlockedSession) {
           throw new Error("Vault is locked");
         }
-        if (hasPrf === hasPin) {
-          throw new Error(
-            "Provide either WebAuthn PRF bytes or a Local Vault PIN",
-          );
+        const credentialId = input.credentialId.trim();
+        if (!credentialId) {
+          throw new Error("credentialId is required");
         }
 
-        const meta = await store.getMeta(unlockedSession.userId);
-        if (!meta || !isVaultMetaV2(meta)) {
-          throw new Error("Multi-slot unlock requires an upgraded v2 vault");
-        }
-
-        const activeSlot = meta.slots.find(
-          (slot) => slot.slotId === unlockedSession!.activeSlotId,
-        );
-        if (!activeSlot) {
-          throw new Error(
-            "Active unlock slot was removed. Lock and unlock with a remaining method first.",
-          );
-        }
-
-        rawVmk = await unwrapVmk(
+        rawAmk = await unwrapAmk(
           unlockedSession.activeSlotKek,
-          activeSlot,
+          unlockedSession.activeSlot,
           unlockedSession.userId,
         );
-
-        const newKdf: VaultKdf = hasPrf
-          ? "webauthn-prf"
-          : options.deriveArgon2idKey
-            ? "pin-argon2id-wasm"
-            : "pin-pbkdf2-sha256";
-
-        const cryptoApi = getCrypto();
         const salt = new Uint8Array(new ArrayBuffer(SALT_BYTES));
-        cryptoApi.getRandomValues(salt);
-        const iterations =
-          newKdf === "pin-pbkdf2-sha256" ? PIN_PBKDF2_ITERATIONS : undefined;
-
-        const newSlotKek = await deriveWrappingKey(
-          newKdf,
-          salt,
-          { prfBytes: prfCopy, pin: input.pin },
-          iterations,
-        );
-
-        const slotId = cryptoApi.randomUUID();
-        const createdAt = new Date().toISOString();
-        const { iv, wrappedKey } = await wrapVmk(
-          newSlotKek,
-          rawVmk,
+        getCrypto().getRandomValues(salt);
+        const prfKek = await derivePrfKek(prfCopy, salt);
+        return await createWrappedSlot(
           unlockedSession.userId,
-          slotId,
-          newKdf,
-        );
-
-        const newSlot: VaultKeySlot = {
-          slotId,
-          kdf: newKdf,
-          ...(newKdf === "webauthn-prf" && input.credentialId !== undefined
-            ? { credentialId: input.credentialId }
-            : {}),
+          "webauthn-prf",
+          prfKek,
           salt,
-          ...(iterations !== undefined ? { iterations } : {}),
-          iv,
-          wrappedKey,
-          createdAt,
-        };
-
-        const filteredSlots = meta.slots.filter((slot) => {
-          if (newKdf === "webauthn-prf") {
-            return !(
-              slot.kdf === "webauthn-prf" &&
-              input.credentialId !== undefined &&
-              slot.credentialId === input.credentialId
-            );
-          }
-          return !isPinKdf(slot.kdf);
-        });
-
-        const updatedSlots = [...filteredSlots, newSlot];
-        const updatedMeta: VaultMetaV2 = {
-          version: 2,
-          userId: meta.userId,
-          createdAt: meta.createdAt,
-          slots: updatedSlots,
-        };
-
-        await store.putMeta(updatedMeta);
-
-        // If the slot we replaced was the currently active slot, promote the replacement
-        // so subsequent addVaultSlot calls remain valid without requiring a re-unlock.
-        const stillHasActive = updatedSlots.some(
-          (slot) => slot.slotId === unlockedSession!.activeSlotId,
+          rawAmk,
+          credentialId,
         );
-        if (!stillHasActive) {
-          unlockedSession = {
-            ...unlockedSession,
-            kdf: newSlot.kdf,
-            activeSlotId: newSlot.slotId,
-            activeSlotKek: newSlotKek,
-          };
-        }
-
-        return updatedSlots.map(toSlotSummary);
       } finally {
-        rawVmk?.fill(0);
-        prfCopy?.fill(0);
+        rawAmk?.fill(0);
+        prfCopy.fill(0);
       }
-    },
-
-    async removeVaultSlot(
-      input: RemoveVaultSlotInput,
-    ): Promise<VaultSlotSummary[]> {
-      if (!unlockedSession) {
-        throw new Error("Vault is locked");
-      }
-      if (!input.slotId && !input.credentialId) {
-        throw new Error("Provide a slotId or credentialId to remove");
-      }
-
-      const meta = await store.getMeta(unlockedSession.userId);
-      if (!meta || !isVaultMetaV2(meta)) {
-        throw new Error("Multi-slot unlock requires an upgraded v2 vault");
-      }
-
-      const remaining = meta.slots.filter((slot) => {
-        if (input.slotId && slot.slotId === input.slotId) {
-          return false;
-        }
-        if (input.credentialId && slot.credentialId === input.credentialId) {
-          return false;
-        }
-        return true;
-      });
-
-      if (remaining.length === 0) {
-        throw new Error("Cannot remove the last vault unlock method");
-      }
-
-      if (remaining.length === meta.slots.length) {
-        return meta.slots.map(toSlotSummary);
-      }
-
-      const updatedMeta: VaultMetaV2 = {
-        version: 2,
-        userId: meta.userId,
-        createdAt: meta.createdAt,
-        slots: remaining,
-      };
-      await store.putMeta(updatedMeta);
-      return remaining.map(toSlotSummary);
-    },
-
-    async resetVault(userId: string): Promise<void> {
-      const normalizedUserId = userId.trim();
-      if (!normalizedUserId) {
-        throw new Error("userId is required");
-      }
-
-      unlockedSession = null;
-      await store.deleteMeta(normalizedUserId);
-      await store.deleteStatePrefix(`${normalizedUserId}:`);
     },
 
     lockVault(): void {
       unlockedSession = null;
+      clearPendingPrfBind();
+    },
+
+    isUnlocked(userId?: string): boolean {
+      if (!unlockedSession) {
+        return false;
+      }
+      if (userId !== undefined) {
+        return unlockedSession.userId === userId.trim();
+      }
+      return true;
+    },
+
+    getDeviceId(): string | null {
+      return unlockedSession?.deviceId ?? null;
+    },
+
+    getActiveKdf(): VaultKdf | null {
+      return unlockedSession?.activeKdf ?? null;
     },
 
     async writeState(recordKey: string, plaintext: Uint8Array): Promise<void> {
@@ -1251,7 +922,7 @@ export function createVaultEngine(
         throw new Error("Vault is locked");
       }
       const fullKey = `${unlockedSession.userId}:${recordKey}`;
-      const aad = buildV2StateAad(unlockedSession.userId, fullKey);
+      const aad = buildStateAad(unlockedSession.userId, fullKey);
       const encrypted = await encryptRecord(
         unlockedSession.vaultKey,
         plaintext,
@@ -1269,7 +940,7 @@ export function createVaultEngine(
       if (!record) {
         return null;
       }
-      const aad = buildV2StateAad(unlockedSession.userId, fullKey);
+      const aad = buildStateAad(unlockedSession.userId, fullKey);
       return decryptRecord(unlockedSession.vaultKey, record, aad);
     },
   };

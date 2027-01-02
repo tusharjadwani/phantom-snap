@@ -2,7 +2,7 @@ import {
   createIndexedDbVaultStore,
   createVaultEngine,
   type VaultKdf,
-  type VaultSlotSummary,
+  type VaultKeySlotDto,
 } from "./vault";
 import {
   createMlsIdentity,
@@ -20,40 +20,38 @@ export interface WorkerPingRequest {
   type: "ping";
 }
 
-export interface WorkerGetVaultStatusRequest {
+export interface WorkerCachePendingRegistrationPrfRequest {
   id: number;
-  type: "getVaultStatus";
+  type: "cachePendingRegistrationPrf";
   userId: string;
+  credentialId: string;
+  prfBytes: Uint8Array;
 }
 
-export interface WorkerUnlockVaultRequest {
+export interface WorkerSetupAccountVaultRequest {
   id: number;
-  type: "unlockVault";
+  type: "setupAccountVault";
   userId: string;
+  pin: string;
+  prfBytes?: Uint8Array;
+  credentialId?: string;
+}
+
+export interface WorkerUnlockAccountVaultRequest {
+  id: number;
+  type: "unlockAccountVault";
+  userId: string;
+  slots: VaultKeySlotDto[];
   prfBytes?: Uint8Array;
   credentialId?: string;
   pin?: string;
 }
 
-export interface WorkerAddVaultSlotRequest {
+export interface WorkerBindPasskeyRequest {
   id: number;
-  type: "addVaultSlot";
-  prfBytes?: Uint8Array;
-  credentialId?: string;
-  pin?: string;
-}
-
-export interface WorkerRemoveVaultSlotRequest {
-  id: number;
-  type: "removeVaultSlot";
-  slotId?: string;
-  credentialId?: string;
-}
-
-export interface WorkerResetVaultRequest {
-  id: number;
-  type: "resetVault";
-  userId: string;
+  type: "bindPasskeyToUnlockedVault";
+  prfBytes: Uint8Array;
+  credentialId: string;
 }
 
 export interface WorkerLockVaultRequest {
@@ -91,11 +89,10 @@ export interface WorkerDecryptMediaRequest {
 
 export type CryptoWorkerRequest =
   | WorkerPingRequest
-  | WorkerGetVaultStatusRequest
-  | WorkerUnlockVaultRequest
-  | WorkerAddVaultSlotRequest
-  | WorkerRemoveVaultSlotRequest
-  | WorkerResetVaultRequest
+  | WorkerCachePendingRegistrationPrfRequest
+  | WorkerSetupAccountVaultRequest
+  | WorkerUnlockAccountVaultRequest
+  | WorkerBindPasskeyRequest
   | WorkerLockVaultRequest
   | WorkerGetDevicePublicKeysRequest
   | WorkerGenerateKeyPackagesRequest
@@ -108,36 +105,33 @@ export interface WorkerPongResponse {
   version: string;
 }
 
-export interface WorkerVaultStatusResponse {
+export interface WorkerPendingPrfCachedResponse {
   id: number;
-  type: "vaultStatus";
-  initialized: boolean;
-  unlocked: boolean;
-  kdf: VaultKdf | null;
-  deviceId: string | null;
-  slotCount: number;
-  hasPrfSlot: boolean;
-  hasPinSlot: boolean;
-  slots: VaultSlotSummary[];
+  type: "pendingPrfCached";
 }
 
-export interface WorkerVaultUnlockedResponse {
+export interface WorkerAccountVaultSetupResponse {
   id: number;
-  type: "vaultUnlocked";
-  unlocked: true;
+  type: "accountVaultSetup";
   deviceId: string;
   kdf: VaultKdf;
+  slotsToUpload: VaultKeySlotDto[];
 }
 
-export interface WorkerVaultSlotsUpdatedResponse {
+export interface WorkerAccountVaultUnlockResponse {
   id: number;
-  type: "vaultSlotsUpdated";
-  slots: VaultSlotSummary[];
+  type: "accountVaultUnlockResult";
+  unlocked: boolean;
+  needsPinToBindPasskey?: boolean;
+  deviceId?: string;
+  kdf?: VaultKdf;
+  newPrfSlot?: VaultKeySlotDto | null;
 }
 
-export interface WorkerVaultResetResponse {
+export interface WorkerPasskeyBoundResponse {
   id: number;
-  type: "vaultReset";
+  type: "passkeyBound";
+  slot: VaultKeySlotDto;
 }
 
 export interface WorkerVaultLockedResponse {
@@ -182,10 +176,10 @@ export interface WorkerErrorResponse {
 
 export type CryptoWorkerResponse =
   | WorkerPongResponse
-  | WorkerVaultStatusResponse
-  | WorkerVaultUnlockedResponse
-  | WorkerVaultSlotsUpdatedResponse
-  | WorkerVaultResetResponse
+  | WorkerPendingPrfCachedResponse
+  | WorkerAccountVaultSetupResponse
+  | WorkerAccountVaultUnlockResponse
+  | WorkerPasskeyBoundResponse
   | WorkerVaultLockedResponse
   | WorkerDevicePublicKeysResponse
   | WorkerKeyPackagesGeneratedResponse
@@ -250,6 +244,31 @@ async function persistMlsSnapshot(client: MlsClient): Promise<void> {
   }
 }
 
+async function loadOrInitializeMls(
+  userId: string,
+  deviceId: string,
+): Promise<void> {
+  try {
+    const existingSnapshot = await vault.readState(MLS_STATE_RECORD_KEY);
+    if (existingSnapshot) {
+      try {
+        activeMlsClient = await importMlsSnapshot(existingSnapshot);
+      } finally {
+        existingSnapshot.fill(0);
+      }
+    } else {
+      const freshClient = await createMlsIdentity(userId, deviceId);
+      activeMlsClient = freshClient;
+      await persistMlsSnapshot(freshClient);
+    }
+    activeDeviceId = deviceId;
+  } catch (mlsError: unknown) {
+    clearActiveMls();
+    vault.lockVault();
+    throw mlsError;
+  }
+}
+
 function toErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
@@ -273,91 +292,79 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
         return;
       }
 
-      case "getVaultStatus": {
-        const status = await vault.getVaultStatus(message.userId);
+      case "cachePendingRegistrationPrf": {
+        vault.cachePendingRegistrationPrf({
+          userId: message.userId,
+          credentialId: message.credentialId,
+          prfBytes: message.prfBytes,
+        });
         workerScope.postMessage({
           id: message.id,
-          type: "vaultStatus",
-          ...status,
+          type: "pendingPrfCached",
         });
         return;
       }
 
-      case "unlockVault": {
+      case "setupAccountVault": {
         clearActiveMls();
-        const result = await vault.unlockVault({
+        const result = await vault.setupAccountVault({
           userId: message.userId,
+          pin: message.pin,
           prfBytes: message.prfBytes,
           credentialId: message.credentialId,
-          pin: message.pin,
         });
-
-        try {
-          const existingSnapshot = await vault.readState(MLS_STATE_RECORD_KEY);
-          if (existingSnapshot) {
-            try {
-              activeMlsClient = await importMlsSnapshot(existingSnapshot);
-            } finally {
-              existingSnapshot.fill(0);
-            }
-          } else {
-            const freshClient = await createMlsIdentity(
-              message.userId,
-              result.deviceId,
-            );
-            activeMlsClient = freshClient;
-            await persistMlsSnapshot(freshClient);
-          }
-          activeDeviceId = result.deviceId;
-        } catch (mlsError: unknown) {
-          clearActiveMls();
-          vault.lockVault();
-          throw mlsError;
-        }
-
+        await loadOrInitializeMls(message.userId, result.deviceId);
         workerScope.postMessage({
           id: message.id,
-          type: "vaultUnlocked",
-          unlocked: result.unlocked,
+          type: "accountVaultSetup",
           deviceId: result.deviceId,
           kdf: result.kdf,
+          slotsToUpload: result.slotsToUpload,
         });
         return;
       }
 
-      case "addVaultSlot": {
-        const slots = await vault.addVaultSlot({
+      case "unlockAccountVault": {
+        clearActiveMls();
+        const result = await vault.unlockAccountVault({
+          userId: message.userId,
+          slots: message.slots,
           prfBytes: message.prfBytes,
           credentialId: message.credentialId,
           pin: message.pin,
         });
+
+        if (!result.unlocked) {
+          workerScope.postMessage({
+            id: message.id,
+            type: "accountVaultUnlockResult",
+            unlocked: false,
+            needsPinToBindPasskey: result.needsPinToBindPasskey,
+          });
+          return;
+        }
+
+        await loadOrInitializeMls(message.userId, result.deviceId);
         workerScope.postMessage({
           id: message.id,
-          type: "vaultSlotsUpdated",
-          slots,
+          type: "accountVaultUnlockResult",
+          unlocked: true,
+          deviceId: result.deviceId,
+          kdf: result.kdf,
+          newPrfSlot: result.newPrfSlot,
         });
         return;
       }
 
-      case "removeVaultSlot": {
-        const slots = await vault.removeVaultSlot({
-          slotId: message.slotId,
+      case "bindPasskeyToUnlockedVault": {
+        const slot = await vault.bindPasskeyToUnlockedVault({
+          prfBytes: message.prfBytes,
           credentialId: message.credentialId,
         });
         workerScope.postMessage({
           id: message.id,
-          type: "vaultSlotsUpdated",
-          slots,
-        });
-        return;
-      }
-
-      case "resetVault": {
-        clearActiveMls();
-        await vault.resetVault(message.userId);
-        workerScope.postMessage({
-          id: message.id,
-          type: "vaultReset",
+          type: "passkeyBound",
+          slot,
         });
         return;
       }
@@ -452,7 +459,10 @@ async function handleMessage(message: CryptoWorkerRequest): Promise<void> {
     }
   } catch (error: unknown) {
     if (
-      (message.type === "unlockVault" || message.type === "addVaultSlot") &&
+      (message.type === "cachePendingRegistrationPrf" ||
+        message.type === "setupAccountVault" ||
+        message.type === "unlockAccountVault" ||
+        message.type === "bindPasskeyToUnlockedVault") &&
       message.prfBytes
     ) {
       message.prfBytes.fill(0);
